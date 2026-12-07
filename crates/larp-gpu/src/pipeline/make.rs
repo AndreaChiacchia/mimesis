@@ -498,6 +498,14 @@ fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
 }
 
+/// Whether the progress thread samples the system commit: for the
+/// warnings of full graphics retention, for drawn-pipeline retention's
+/// guard, and while the guard is paused whatever the settings (a quad mask
+/// variant's worker pauses it with both off, and only a sample resumes it).
+fn commit_sample_wanted(keep_graphics: bool, keep_drawn: bool, paused: bool) -> bool {
+    keep_graphics || keep_drawn || paused
+}
+
 /// Whether the drawn-pipeline retention is paused after a reading of
 /// `headroom_bytes`, given whether it was (`paused`): it pauses below the
 /// floor, and resumes only from [`DRAWN_RESUME_COMMIT_HEADROOM_BYTES`] up.
@@ -514,9 +522,22 @@ fn drawn_commit_paused(paused: bool, headroom_bytes: u64) -> bool {
 /// Reads the system commit and pauses or resumes the drawn-pipeline and
 /// quad mask variant retention ([`drawn_commit_paused`]).
 fn refresh_drawn_commit_guard() {
+    // One refresh at a time, the sample taken under the lock: two callers
+    // (workers, the progress thread) could otherwise store readings of
+    // different moments out of order, and an older one clear a newer pause.
+    let _one = GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
     let Some(commit) = SystemCommit::sample() else {
         return;
     };
+    apply_drawn_commit_guard(&commit);
+}
+
+/// Serializes [`refresh_drawn_commit_guard`].
+static GUARD_REFRESH: Mutex<()> = Mutex::new(());
+
+/// The pause or resume [`drawn_commit_paused`] gives for `commit`, said in
+/// the log when it changes. Called with [`GUARD_REFRESH`] held.
+fn apply_drawn_commit_guard(commit: &SystemCommit) {
     let was = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
     let paused = drawn_commit_paused(was, commit.headroom());
     if paused == was {
@@ -693,6 +714,40 @@ fn page_file_volume(name: &str) -> Option<char> {
     }
 }
 
+/// [`page_file_growth`] read at most once every [`COMMIT_SAMPLE_INTERVAL`]:
+/// the guard is refreshed from pipeline workers every
+/// [`DRAWN_COMMIT_CHECK_STRIDE`] pipelines kept, and the page files' query
+/// with a free-space query per volume is not for every one of those.
+fn page_file_growth_cached() -> u64 {
+    static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    cached(
+        &LAST,
+        Instant::now(),
+        COMMIT_SAMPLE_INTERVAL,
+        page_file_growth,
+    )
+}
+
+/// The value in `cell` if it was read less than `every` before `now`, else
+/// `read()`, kept with `now`. Readers that find it due at once wait on the
+/// lock and take the one fresh reading.
+fn cached<T: Copy>(
+    cell: &Mutex<Option<(Instant, T)>>,
+    now: Instant,
+    every: Duration,
+    read: impl FnOnce() -> T,
+) -> T {
+    let mut last = cell.lock().unwrap_or_else(|e| e.into_inner());
+    match *last {
+        Some((at, value)) if now.saturating_duration_since(at) < every => value,
+        _ => {
+            let value = read();
+            *last = Some((now, value));
+            value
+        }
+    }
+}
+
 /// How much the system's page files can still grow (`SystemPageFileInformationEx`:
 /// each file's size now and maximum, a system-managed one's included),
 /// capped by its volume's free space. 0 if it cannot be read: the reading
@@ -811,7 +866,7 @@ impl SystemCommit {
         Some(Self {
             used: (info.CommitTotal as u64).saturating_mul(info.PageSize as u64),
             limit: (info.CommitLimit as u64).saturating_mul(info.PageSize as u64),
-            growable: page_file_growth(),
+            growable: page_file_growth_cached(),
         })
     }
 
@@ -1903,10 +1958,12 @@ fn progress() {
         let mut commit_warning_active = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
+            let paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+            if commit_sample_wanted(keep_graphics_pipelines(), keep_drawn_pipelines_enabled(), paused)
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
                 last_commit_sample = Instant::now();
+                let _one = GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(commit) = SystemCommit::sample() {
                     if keep_graphics_pipelines() {
                         let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
@@ -1916,9 +1973,11 @@ fn progress() {
                         commit_warning_active = low;
                     }
                     // Every sample, not only a low one: a pause ends once
-                    // the headroom is back (#2446).
-                    if keep_drawn_pipelines_enabled() {
-                        refresh_drawn_commit_guard();
+                    // the headroom is back (#2446). A paused guard is
+                    // looked at whatever the settings: a quad mask variant's
+                    // worker pauses it with drawn-pipeline retention off.
+                    if keep_drawn_pipelines_enabled() || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+                        apply_drawn_commit_guard(&commit);
                     }
                 }
             }
@@ -3417,6 +3476,41 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paused_guard_is_sampled_with_every_retention_setting_off() {
+        assert!(commit_sample_wanted(false, false, true));
+        assert!(!commit_sample_wanted(false, false, false));
+        assert!(commit_sample_wanted(true, false, false));
+        assert!(commit_sample_wanted(false, true, false));
+    }
+
+    #[test]
+    fn the_page_file_query_runs_once_per_interval_however_often_it_is_asked() {
+        let cell = Mutex::new(None);
+        let reads = std::cell::Cell::new(0u32);
+        let read = || {
+            reads.set(reads.get() + 1);
+            u64::from(reads.get()) << 30
+        };
+        let start = Instant::now();
+        let every = Duration::from_secs(30);
+        // 1,000 stride checks inside one interval: one query.
+        for k in 0..1000u64 {
+            assert_eq!(
+                cached(&cell, start + Duration::from_millis(k * 20), every, read),
+                1 << 30
+            );
+        }
+        assert_eq!(reads.get(), 1);
+        // Due again at the interval: read once more, then kept.
+        assert_eq!(cached(&cell, start + every, every, read), 2 << 30);
+        assert_eq!(
+            cached(&cell, start + every + Duration::from_secs(1), every, read),
+            2 << 30
+        );
+        assert_eq!(reads.get(), 2);
+    }
 
     #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {

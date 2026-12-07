@@ -548,7 +548,7 @@ fn apply_drawn_commit_guard(commit: &SystemCommit) {
         tracing::warn!(
             used_mib = commit.used >> 20,
             limit_mib = commit.limit >> 20,
-            page_file_can_grow_mib = commit.growable >> 20,
+            page_file_can_grow_mib = commit.growable() >> 20,
             headroom_mib = commit.headroom() >> 20,
             floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
             resume_mib = DRAWN_RESUME_COMMIT_HEADROOM_BYTES >> 20,
@@ -669,10 +669,13 @@ fn keep_graphics_pipelines() -> bool {
 struct SystemCommit {
     used: u64,
     limit: u64,
-    /// How much the page files can still grow ([`page_file_growth`]):
-    /// Windows extends a page file below its maximum on demand, so this is
-    /// commit the limit does not show yet (#2446).
-    growable: u64,
+    /// The commit limit the page files can grow to: the limit and what
+    /// they can still grow ([`page_file_growth`]), read at one moment.
+    /// Windows extends a page file below its maximum on demand, so part of
+    /// it is commit the limit does not show yet (#2446); and as a file
+    /// grows, the limit takes what the growth gives up, so the sum stays
+    /// what it was and an older reading of it holds against a fresh limit.
+    ceiling: u64,
 }
 
 /// One page file: its size now, the most Windows may grow it to, and the
@@ -714,18 +717,19 @@ fn page_file_volume(name: &str) -> Option<char> {
     }
 }
 
-/// [`page_file_growth`] read at most once every [`COMMIT_SAMPLE_INTERVAL`]:
-/// the guard is refreshed from pipeline workers every
-/// [`DRAWN_COMMIT_CHECK_STRIDE`] pipelines kept, and the page files' query
-/// with a free-space query per volume is not for every one of those.
-fn page_file_growth_cached() -> u64 {
+/// [`SystemCommit::ceiling`], `limit` (read now) and [`page_file_growth`]
+/// added, read at most once every [`COMMIT_SAMPLE_INTERVAL`]: the guard is
+/// refreshed from pipeline workers every [`DRAWN_COMMIT_CHECK_STRIDE`]
+/// pipelines kept, and the page files' query with a free-space query per
+/// volume is not for every one of those. The sum, not the growth, is kept:
+/// a page file that grows after the reading moves commit from the growth
+/// to the limit, and a kept growth added to the fresh limit would count it
+/// twice.
+fn commit_ceiling_cached(limit: u64) -> u64 {
     static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
-    cached(
-        &LAST,
-        Instant::now(),
-        COMMIT_SAMPLE_INTERVAL,
-        page_file_growth,
-    )
+    cached(&LAST, Instant::now(), COMMIT_SAMPLE_INTERVAL, || {
+        limit.saturating_add(page_file_growth())
+    })
 }
 
 /// The value in `cell` if it was read less than `every` before `now`, else
@@ -795,26 +799,46 @@ fn page_file_growth() -> u64 {
         GetSystemInfo(&mut info);
         u64::from(info.dwPageSize)
     };
-    // u64s keep the entries (pointers inside) aligned.
+    /// `STATUS_INFO_LENGTH_MISMATCH`: the buffer is too small for the list.
+    const LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+    // u64s keep the entries (pointers inside) aligned. 4 KiB holds about a
+    // hundred files; a longer list is asked for again in a buffer its size.
     let mut buffer = vec![0u64; 512];
     let mut returned = 0u32;
-    // SAFETY: the buffer and its byte length describe writable memory.
-    let status = unsafe {
-        NtQuerySystemInformation(
-            SYSTEM_PAGE_FILE_INFORMATION_EX,
-            buffer.as_mut_ptr().cast(),
-            (buffer.len() * 8) as u32,
-            &mut returned,
-        )
-    };
+    let mut status = 0;
+    for _ in 0..3 {
+        // SAFETY: the buffer and its byte length describe writable memory.
+        status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PAGE_FILE_INFORMATION_EX,
+                buffer.as_mut_ptr().cast(),
+                (buffer.len() * 8) as u32,
+                &mut returned,
+            )
+        };
+        if status != LENGTH_MISMATCH {
+            break;
+        }
+        let wanted = (returned as usize).div_ceil(8).max(buffer.len() * 2);
+        buffer = vec![0u64; wanted];
+    }
     if status < 0 || returned == 0 || page == 0 {
+        tracing::debug!(
+            status = format_args!("{status:#x}"),
+            returned,
+            "pipelines: the page files' sizes are not read; the commit guard counts no growth"
+        );
         return 0;
     }
     let bytes = (returned as usize).min(buffer.len() * 8);
     let base = buffer.as_ptr().cast::<u8>();
     let mut files = Vec::new();
-    let mut at = 0usize;
-    while at + size_of::<PageFileInformationEx>() <= bytes {
+    let entries = entry_offsets(bytes, size_of::<PageFileInformationEx>(), |at| {
+        // SAFETY: inside the buffer: `entry_offsets` asks only where a whole
+        // entry fits; its first field, 8-aligned.
+        unsafe { base.add(at).cast::<u32>().read() }
+    });
+    for at in entries {
         // SAFETY: an entry the system wrote inside the buffer, 8-aligned.
         let entry = unsafe { &*base.add(at).cast::<PageFileInformationEx>() };
         // SAFETY: the name the system points the entry at, `length` bytes.
@@ -842,13 +866,34 @@ fn page_file_growth() -> u64 {
                 volume_free: if known { free } else { 0 },
             };
             files.push((file, volume));
-        }
-        match entry.next_entry_offset {
-            0 => break,
-            next => at += next as usize,
+        } else if !UNNAMED_SAID.swap(true, Ordering::Relaxed) {
+            // The system names page files `\??\X:\...`; one named another
+            // way (a volume device path) has its growth not counted.
+            tracing::debug!(name = %name, "pipelines: a page file named without a drive letter; its growth is not counted");
         }
     }
     growth_of(&files)
+}
+
+static UNNAMED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Where the entries of a list the system wrote lie: `bytes` long, entries
+/// of `entry` bytes, each giving (`next`, from its place) how far on the
+/// next one begins (0: the last). Only entries that fit whole are given;
+/// an offset that would not move past the entry (a loop or an overlap)
+/// ends the walk.
+fn entry_offsets(bytes: usize, entry: usize, next: impl Fn(usize) -> u32) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at.checked_add(entry).is_some_and(|end| end <= bytes) {
+        out.push(at);
+        let step = next(at) as usize;
+        if step < entry {
+            break;
+        }
+        at += step;
+    }
+    out
 }
 
 impl SystemCommit {
@@ -863,25 +908,30 @@ impl SystemCommit {
         if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
             return None;
         }
+        let limit = (info.CommitLimit as u64).saturating_mul(info.PageSize as u64);
         Some(Self {
             used: (info.CommitTotal as u64).saturating_mul(info.PageSize as u64),
-            limit: (info.CommitLimit as u64).saturating_mul(info.PageSize as u64),
-            growable: page_file_growth_cached(),
+            limit,
+            ceiling: commit_ceiling_cached(limit),
         })
     }
 
-    /// The commit still to be had: up to the limit, and what the page files
-    /// can still grow (Windows grows them as commit nears the limit).
+    /// What the page files can still grow by, as of [`Self::ceiling`].
+    fn growable(&self) -> u64 {
+        self.ceiling.saturating_sub(self.limit)
+    }
+
+    /// The commit still to be had: up to the limit the page files can grow
+    /// to (Windows grows them as commit nears the limit); never less than
+    /// up to the limit now.
     fn headroom(&self) -> u64 {
-        self.limit
-            .saturating_add(self.growable)
-            .saturating_sub(self.used)
+        self.ceiling.max(self.limit).saturating_sub(self.used)
     }
 
     fn report(&self, threshold: u64, phase: &str) {
         let used_mib = self.used >> 20;
         let limit_mib = self.limit >> 20;
-        let page_file_can_grow_mib = self.growable >> 20;
+        let page_file_can_grow_mib = self.growable() >> 20;
         let headroom_mib = self.headroom() >> 20;
         if self.headroom() < threshold {
             tracing::warn!(
@@ -3561,7 +3611,7 @@ mod tests {
         let commit = SystemCommit {
             used: 60 << 30,
             limit: 64 << 30,
-            growable: 0,
+            ceiling: 64 << 30,
         };
         assert_eq!(commit.headroom(), 4 << 30);
         let over_limit = SystemCommit { used: 65 << 30, ..commit };
@@ -3582,10 +3632,11 @@ mod tests {
         let commit = SystemCommit {
             used: 37_387 << 20,
             limit: 40_084 << 20,
-            growable,
+            ceiling: (40_084 << 20) + growable,
         };
         assert!(commit.headroom() > 18 * GIB);
         assert!(!drawn_commit_headroom_low(commit.headroom()));
+        assert_eq!(commit.growable(), 16 * GIB);
 
         // A fixed page file (maximum = size) adds nothing; a full volume caps the growth.
         assert_eq!(
@@ -3641,6 +3692,53 @@ mod tests {
             None
         );
         assert_eq!(page_file_volume(""), None);
+    }
+
+    #[test]
+    fn a_page_file_grown_after_the_reading_is_not_counted_twice() {
+        const GIB: u64 = 1 << 30;
+        // Read: limit 40 GiB, the page file can grow 16 GiB more.
+        let ceiling = 40 * GIB + 16 * GIB;
+        // Windows then grows the file by 4 GiB: a fresh limit of 44 GiB,
+        // 50 GiB in use. The kept ceiling still holds: 6 GiB left, not 10.
+        let grown = SystemCommit {
+            used: 50 * GIB,
+            limit: 44 * GIB,
+            ceiling,
+        };
+        assert_eq!(grown.headroom(), 6 * GIB);
+        assert_eq!(grown.growable(), 12 * GIB);
+        // A limit past the kept ceiling (a page file made larger since)
+        // counts as it is.
+        let raised = SystemCommit {
+            used: 50 * GIB,
+            limit: 60 * GIB,
+            ceiling,
+        };
+        assert_eq!(raised.headroom(), 10 * GIB);
+        assert_eq!(raised.growable(), 0);
+    }
+
+    #[test]
+    fn the_page_file_list_is_walked_only_over_whole_entries() {
+        // Entries of 48 bytes; `next` gives each entry's offset to the next.
+        let chain = |nexts: &'static [(usize, u32)]| {
+            move |at: usize| nexts.iter().find(|n| n.0 == at).map_or(0, |n| n.1)
+        };
+        // Nothing written.
+        assert_eq!(entry_offsets(0, 48, chain(&[])), Vec::<usize>::new());
+        // Less than one entry.
+        assert_eq!(entry_offsets(40, 48, chain(&[])), Vec::<usize>::new());
+        // One entry, the last.
+        assert_eq!(entry_offsets(48, 48, chain(&[(0, 0)])), vec![0]);
+        // Three chained.
+        assert_eq!(entry_offsets(160, 48, chain(&[(0, 56), (56, 56), (112, 0)])), vec![0, 56, 112]);
+        // The second entry is cut off by the end of what was written.
+        assert_eq!(entry_offsets(80, 48, chain(&[(0, 56)])), vec![0]);
+        // An offset that does not move past its entry (a loop, an overlap).
+        assert_eq!(entry_offsets(200, 48, chain(&[(0, 8)])), vec![0]);
+        // An offset far past the end.
+        assert_eq!(entry_offsets(100, 48, chain(&[(0, u32::MAX)])), vec![0]);
     }
 
     #[test]

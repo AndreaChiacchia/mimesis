@@ -9,7 +9,9 @@
 //! another's colour for one frame.
 //!
 //! The hair resolve's own descriptor table names the two textures ([`note`]);
-//! a copy into either is read at its recording (`crate::list`).
+//! a copy into either is read at its recording (`crate::list`). A released
+//! texture is forgotten ([`forget`], `crate::resource`'s drop), so another
+//! made later at its address is copied as any other.
 //!
 //! Mimesis: `LARP_HAIR_TABLES=0` turns it off ([`ON`]); no table is then
 //! noted, and every copy is read at submission as before.
@@ -67,6 +69,19 @@ impl Tables {
     fn holds(&self, resource: usize) -> bool {
         resource != 0 && self.0.iter().any(|t| t.load(Relaxed) == resource)
     }
+
+    /// A released object's address may be reused by an unrelated texture.
+    fn forget(&self, resource: usize) {
+        if resource == 0 {
+            return;
+        }
+        for slot in &self.0 {
+            if slot.load(Relaxed) == resource {
+                // A resolve may have replaced this entry since the load.
+                let _ = slot.compare_exchange(resource, 0, Relaxed, Relaxed);
+            }
+        }
+    }
 }
 
 /// Whether the program `hash` is one of the hair resolve's.
@@ -86,6 +101,11 @@ pub(crate) fn is_table(resource: usize) -> bool {
     TABLES.holds(resource)
 }
 
+/// Forget any hair colour table that still names the released object.
+pub(crate) fn forget(resource: usize) {
+    TABLES.forget(resource);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,6 +123,69 @@ mod tests {
         // Made again by the title: the new one, and no longer the old.
         tables.note([Some(View::Shader(0x40, None)), None]);
         assert!(tables.holds(0x40) && !tables.holds(0x10));
+    }
+
+    const A: usize = 0x10;
+    const B: usize = 0x20;
+    const C: usize = 0x30;
+
+    /// Tables noting `views` in a fresh tracker.
+    fn noted(views: [Option<View>; 2]) -> Tables {
+        let tables = Tables::new();
+        tables.note(views);
+        tables
+    }
+
+    fn shader(resource: usize) -> Option<View> {
+        Some(View::Shader(resource, None))
+    }
+
+    #[test]
+    fn a_released_table_is_forgotten_and_its_address_is_free_for_reuse() {
+        // A's object released: a later texture at its address is no table.
+        let tables = noted([shader(A), shader(B)]);
+        tables.forget(A);
+        assert!(!tables.holds(A) && tables.holds(B));
+        // Named again by a resolve, it is one again.
+        tables.note([shader(A), None]);
+        assert!(tables.holds(A) && tables.holds(B));
+
+        // Forgetting B twice leaves A, and B gone both times.
+        let tables = noted([shader(A), shader(B)]);
+        tables.forget(B);
+        assert!(tables.holds(A) && !tables.holds(B));
+        tables.forget(B);
+        assert!(tables.holds(A) && !tables.holds(B));
+    }
+
+    #[test]
+    fn forgetting_clears_both_slots_and_nothing_else() {
+        // Both slots naming one object: neither may be left.
+        let tables = noted([shader(A), shader(A)]);
+        tables.forget(A);
+        assert!(!tables.holds(A));
+
+        // Slot 0 replaced by C since: forgetting A leaves C and B.
+        let tables = noted([shader(A), shader(B)]);
+        tables.note([shader(C), None]);
+        tables.forget(A);
+        assert!(tables.holds(C) && tables.holds(B) && !tables.holds(A));
+
+        // The null object and one never noted change nothing.
+        let tables = noted([shader(A), shader(B)]);
+        tables.forget(0);
+        tables.forget(C);
+        assert!(tables.holds(A) && tables.holds(B));
+        assert!(!tables.holds(0) && !tables.holds(C));
+    }
+
+    #[test]
+    fn a_forgotten_table_stays_absent_through_missing_or_other_views() {
+        let tables = noted([shader(A), shader(B)]);
+        tables.forget(A);
+        tables.note([None, None]);
+        tables.note([Some(View::Constant(A as u64, 256)), None]);
+        assert!(!tables.holds(A) && tables.holds(B));
     }
 
     #[test]

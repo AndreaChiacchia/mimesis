@@ -1,52 +1,20 @@
-//! Two opt-in fixes for rain from the title's weather calendar (#5574).
-//! The sites are in `larp_game::hooks::WeatherRain`, placed by `apps/larp`
-//! `hooks.rs` `weather_rain`; every site's bytes are compared first.
+//! Rain from the title's weather calendar (LarpCity #5618): the two
+//! switches of [`rain`], `LARP_WEATHER_RAIN_SKY` and
+//! `LARP_WEATHER_RAIN_LINEAR`.
 //!
-//! The manager picks the weather from a fixed calendar (cycle set, variant,
-//! list of days, slots of hour and type) indexed by the game clock, in
-//! `Weather_UpdatePerFrame` (`+0x2370f50`). The calendar's rain types get a
-//! non-zero rain value, but they draw the sky of a type without rain, whose
-//! cloud gives the rain map almost no density: the rain effect is never
-//! made (or barely), while a mission's rain (type 36) rains.
-//!
-//! - `LARP_WEATHER_RAIN_SKY=1|N` (`weather/rain_sky.rs`): the season's
-//!   types named for rain that draw a sky some type without rain draws get
-//!   the sky preset (+0x28 only) of the base type of their name (`1`), or
-//!   of type N (2-167). Memory only; nothing is saved; a type shown waits
-//!   up to 120 s.
-//! - `LARP_WEATHER_RAIN_LINEAR=1` (`weather/rain_linear.rs`,
-//!   `LARP_WEATHER_RAIN_LINEAR_EXP` in [0.25, 1), default 0.5): the rain
-//!   map's coverage value `K` (+0x82C of the density pass's constant block)
-//!   is sent to the card as `K^EXP` inside (0, 1): at the downpour's 0.6
-//!   the map's `2K - 1` term goes from 0.2 to 0.55; 0 and 1 unchanged. A
-//!   per-thread copy of the block is sent; the title's block is not
-//!   written.
+//! Upstream they sit in its `weather` module, under the `weather_fix`
+//! option (`LARP_WEATHER_FIX`). Mimesis has sov87's weather fix instead
+//! (`apps/larp` `weather.rs`, also `LARP_WEATHER_FIX`), so this module
+//! holds only the rain and the two things it takes from upstream's parent:
+//! [`install`] and `copy`. `apps/larp` calls [`install`] before sov87's
+//! `weather::install`, whose detour at the weather update's entry
+//! (`+0x2370f50`) the rain sky's byte check would refuse.
 //!
 //! Mimesis turns both on by default (`LARP_WEATHER_RAIN_SKY` as `1`, the
 //! exponent 0.5): `LARP_WEATHER_RAIN_SKY=0` and `LARP_WEATHER_RAIN_LINEAR=0`
 //! turn them off. Upstream they are off unless set.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{LazyLock, OnceLock};
-
-use larp_game::hooks::{Code, WeatherRain};
-use larp_loader::callhook::{self, Regs};
-
-/// The build's sites (`larp_game::hooks::WeatherRain`), set by [`install`].
-static TABLE: OnceLock<&'static WeatherRain> = OnceLock::new();
-
-/// # Panics
-/// Before [`install`] set the table; every caller runs after it.
-fn table() -> &'static WeatherRain {
-    TABLE
-        .get()
-        .expect("weather: the table is set before any hook runs")
-}
-
-mod rain_linear;
-mod rain_sky;
-
-static BASE: AtomicUsize = AtomicUsize::new(0);
+mod rain;
 
 /// A switch that is on unless set to `0`, `off`, `false` or `no` (any case).
 fn on_unless_off(value: Option<&str>) -> bool {
@@ -58,118 +26,35 @@ fn on_unless_off(value: Option<&str>) -> bool {
     })
 }
 
-/// `LARP_WEATHER_RAIN_SKY=1|N` ([`rain_sky`]), `1` when unset; off unless its functions were
-/// checked.
-static RAIN_SKY: LazyLock<rain_sky::Mode> =
-    LazyLock::new(|| rain_sky::mode(std::env::var("LARP_WEATHER_RAIN_SKY").ok().as_deref()));
-static RAIN_SKY_OK: AtomicBool = AtomicBool::new(false);
-/// `LARP_WEATHER_RAIN_LINEAR` ([`rain_linear`]), on unless `0`.
-static RAIN_LINEAR: LazyLock<bool> =
-    LazyLock::new(|| on_unless_off(std::env::var("LARP_WEATHER_RAIN_LINEAR").ok().as_deref()));
-
-/// # Safety
-/// The checked image at `base`, on the title's thread before the weather update.
-unsafe fn with_script_lock(base: usize, f: impl FnOnce()) {
-    let t = table();
-    // SAFETY: the caller's promise; `install` compared the functions' first bytes.
-    unsafe {
-        let lock: unsafe extern "system" fn(usize) = std::mem::transmute(base + t.script_lock.rva);
-        let unlock: unsafe extern "system" fn(usize) =
-            std::mem::transmute(base + t.script_unlock.rva);
-        lock(base + t.script_mutex);
-        f();
-        unlock(base + t.script_mutex);
-    }
-}
-
-fn image_size(base: usize) -> usize {
-    // SAFETY: a mapped image keeps its headers.
-    unsafe {
-        let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
-        ((nt + 0x50) as *const u32).read_unaligned() as usize
-    }
-}
-
-fn bytes_match(base: usize, rva: usize, expected: &[u8]) -> bool {
-    if rva.saturating_add(expected.len()) > image_size(base) {
-        return false;
-    }
-    // SAFETY: inside the mapped image, whose headers gave its size.
-    unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) == expected }
-}
-
-/// The first of `codes` whose bytes the image at `base` does not have.
-fn first_mismatch(base: usize, codes: &[Code]) -> Option<usize> {
-    codes
-        .iter()
-        .find(|c| !bytes_match(base, c.rva, c.bytes))
-        .map(|c| c.rva)
-}
-
-/// # Safety
-/// `base` is the mapped, checked image (see [`install`]).
-unsafe fn read<T: Copy>(base: usize, rva: usize) -> T {
-    // SAFETY: an image global of the checked build.
-    unsafe { std::ptr::read_volatile((base + rva) as *const T) }
-}
-
-/// Before the frame's `Weather_UpdatePerFrame`, on the title's thread.
-unsafe extern "C" fn frame(_regs: *mut Regs) {
-    let base = BASE.load(Ordering::Acquire);
-    if base == 0 || !RAIN_SKY_OK.load(Ordering::Acquire) {
-        return;
-    }
-    // SAFETY: `install` checked the build and the script lock; the title's thread before
-    // the weather update.
-    unsafe { rain_sky::step(base, *RAIN_SKY) };
-}
-
-/// Whether either switch is on (the caller looks the table up only then).
-pub fn wanted() -> bool {
-    *RAIN_LINEAR || *RAIN_SKY != rain_sky::Mode::Off
-}
-
-/// Places what `LARP_WEATHER_RAIN_SKY` and `LARP_WEATHER_RAIN_LINEAR` ask
-/// for in the image at `base`, if its code has the table's bytes at every
-/// site. The hooks: `apps/larp` `hooks.rs` `weather_rain`.
+/// Places the rain switches that are on, if the image is a build with
+/// their sites.
 ///
 /// # Safety
-/// `table` is for this exact image (its hash), mapped at `base`; no title
-/// thread runs yet.
-pub unsafe fn install(table: &'static WeatherRain, base: usize) {
-    if TABLE.set(table).is_err() {
-        return;
+/// `base` is the mapped title image of `size` bytes; no title thread runs
+/// yet; no hook is placed yet at the weather update's entry.
+pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
+    // SAFETY: the caller's promise.
+    unsafe { rain::install(blake3_hex, base, size) };
+}
+
+/// Copies `out.len()` bytes at `addr` of our own process, through the
+/// kernel: false, with no fault, where they are not all readable.
+#[cfg(windows)]
+fn copy(addr: usize, out: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if addr == 0 || out.is_empty() || addr.checked_add(out.len()).is_none() {
+        return false;
     }
-    if *RAIN_LINEAR {
-        let exp = std::env::var("LARP_WEATHER_RAIN_LINEAR_EXP").ok();
-        // SAFETY: the caller's promise; the module checks every site it touches.
-        unsafe { rain_linear::install(base, exp.as_deref()) };
-    }
-    if *RAIN_SKY == rain_sky::Mode::Off {
-        return;
-    }
-    let t = table;
-    let call_ok = bytes_match(base, t.update_call.rva, &t.update_call.bytes);
-    let mismatch = first_mismatch(base, &[t.script_lock, t.script_unlock, t.update])
-        .or((!call_ok).then_some(t.update_call.rva));
-    if let Some(rva) = mismatch {
-        tracing::warn!("weather rain sky: title+{rva:#x} is not the code the table names: off");
-        return;
-    }
-    RAIN_SKY_OK.store(true, Ordering::Release);
-    BASE.store(base, Ordering::Release);
-    // SAFETY: the caller's promise; `redirect_call` checks the call's target.
-    match unsafe { callhook::redirect_call(base + t.update_call.rva, base + t.update.rva, frame) } {
-        Ok(()) => tracing::info!(
-            "weather rain sky: {:?}, once the type table is loaded",
-            *RAIN_SKY
-        ),
-        Err(e) => {
-            BASE.store(0, Ordering::Release);
-            RAIN_SKY_OK.store(false, Ordering::Release);
-            tracing::warn!(error = %e, "weather rain sky: frame hook not placed");
-        }
-    }
+    let mut done = 0;
+    // SAFETY: the destination is `out`; the kernel checks the source.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), addr as _, out.as_mut_ptr().cast(), out.len(), &mut done) };
+    ok != 0 && done == out.len()
+}
+
+#[cfg(not(windows))]
+fn copy(_addr: usize, _out: &mut [u8]) -> bool {
+    false
 }
 
 #[cfg(test)]

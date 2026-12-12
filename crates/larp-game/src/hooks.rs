@@ -490,19 +490,21 @@ pub struct Code {
     pub bytes: &'static [u8],
 }
 
-/// Rain from the weather calendar (`larp_hle::weather`, #5574): the
+/// Rain from the weather calendar (`larp_hle::weather` `rain`): the
 /// calendar's rain types draw a dry type's sky, so the rain map stays
 /// almost empty.
 #[derive(Debug, Clone, Copy)]
 pub struct WeatherRain {
-    /// The frame's call of `Weather_UpdatePerFrame` (in `+0xb0c990`): the
+    /// The frame's call of the weather update (in `+0xb0c990`): the
     /// rain sky's step runs just before it.
     pub update_call: CallSite,
-    /// `Weather_UpdatePerFrame`'s first instructions: the outer gate, then
+    /// The weather update's first instructions: the outer gate, then
     /// the freeze flag.
     pub update: Code,
-    /// The script mutex every weather native takes (recursive: owner
-    /// thread and count), and its lock and unlock (`fn(mutex)`).
+    /// The script mutex every weather native takes, and its lock and
+    /// unlock (`fn(mutex)`). Recursive: its lock word (`u64` at +0) has the
+    /// owner's thread id in its high half, `u32::MAX` while free; the
+    /// recursion count is at +0x10.
     pub script_mutex: usize,
     pub script_lock: Code,
     pub script_unlock: Code,
@@ -533,7 +535,7 @@ pub struct WeatherManager {
 
 /// The rain map's coverage `K`: the float at +0x82C of the 3424-byte
 /// constant block of the weather's density pass, which compute
-/// `6336cb3769fc53d7` reads (`larp_hle::weather` `rain_linear`).
+/// `6336cb3769fc53d7` reads (`larp_hle::weather` `rain::linear`).
 #[derive(Debug, Clone, Copy)]
 pub struct RainCoverage {
     /// The function that stores `K` in the block and sends the block.
@@ -2738,6 +2740,9 @@ mod tests {
         for h in HOOKS {
             let Some(w) = h.weather_rain else { continue };
             let call = |c: CallSite| PREFERRED + c.rva as i64 + 5 + disp(&c.bytes, 1);
+            // The unlock's first bytes: `mov rax, [rcx]` (the lock word at +0), then the
+            // recursion count's `dec dword [rcx+0x10]`.
+            assert!(w.script_unlock.bytes.starts_with(&[0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10]));
             assert_eq!(call(w.update_call), PREFERRED + w.update.rva as i64);
             let c = w.coverage;
             let send = PREFERRED + c.send.rva as i64;

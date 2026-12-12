@@ -114,6 +114,8 @@ mod own_bits;
 mod rect;
 mod sampler;
 mod shader;
+#[cfg(all(test, windows))]
+mod tail_tests;
 mod threading;
 pub mod validator;
 mod wave;

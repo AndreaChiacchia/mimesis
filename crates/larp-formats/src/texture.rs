@@ -1019,7 +1019,7 @@ impl Layout {
         let per_band = units.div_ceil(workers);
         let end = need;
         let tile_row = &tile_row;
-        std::thread::scope(|scope| {
+        let copied_units = std::thread::scope(|scope| {
             let mut rest = &mut dst[..end];
             let mut at = 0usize;
             let mut u0 = 0usize;
@@ -1036,15 +1036,22 @@ impl Layout {
                     }
                 };
                 if u1 < units {
-                    scope.spawn(run);
+                    if std::thread::Builder::new().spawn_scoped(scope, run).is_err() {
+                        // Join the started bands before the caller copies the rest.
+                        return u0;
+                    }
                 } else {
                     // The last band: the caller's own.
                     run();
                 }
                 u0 = u1;
             }
+            units
         });
         drop(helpers);
+        for u in copied_units..units {
+            tile_row(src, dst, 0, (u / tile_rows) as u32, u % tile_rows);
+        }
         Ok(())
     }
 }

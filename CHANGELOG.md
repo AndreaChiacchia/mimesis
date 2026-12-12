@@ -6,6 +6,34 @@ Before tagging a release, add its section here: `bash tools/release-notes.sh --d
 
 ## [Unreleased]
 
+## [1.1.0-rc.3] - 2026-12-12
+
+Pre-release for testing: 1.1.0-rc.2 plus stutter and loading fixes from LarpCity v1.3.1, and a follow-up to the hair fix. Extract it over a larp v1.3.0 `Larp\` folder, or over Mimesis 1.0.0, 1.1.0-rc.1 or 1.1.0-rc.2.
+
+Cache: NONE. No shader or pipeline changes: updating from Mimesis 1.0.0, 1.1.0-rc.1 or 1.1.0-rc.2 keeps your compiled shaders.
+
+The LarpCity fixes below have no switch, as upstream: profile [2] Safe does not turn them off.
+
+### Performance
+- Fewer pipelines made again in missions and after loads. One reading of less than 4 GiB of free Windows commit (a browser opening, or a page file Windows had not grown yet) stopped Mimesis keeping drawn pipelines and quad mask variants for the rest of the session, so places you came back to made theirs again, a stutter each. The pause now ends once 6 GiB are free again, counts the room the page file can still grow by, and is checked as pipelines finish. If your `play.log` says `commit headroom fell below 4 GiB`, this is for you. LarpCity [#2469](https://github.com/larpcity/larp/pull/2469), [#4499](https://github.com/larpcity/larp/pull/4499).
+- DirectStorage: the game's real-time requests keep their place ahead of high-priority ones instead of being merged with them. LarpCity [#4014](https://github.com/larpcity/larp/pull/4014).
+- Shadow buffers that are removed or replaced are freed after the buffer table's lock is let go, not while it is held. LarpCity [#5470](https://github.com/larpcity/larp/pull/5470).
+
+### Stability
+- DirectStorage's decoded-result store stops taking entries when storing one would leave less than 10 GiB free on the drive, instead of growing until the drive is full (reported upstream as crashes after long sessions). A drive whose free space cannot be read is treated as having none. LarpCity [#5356](https://github.com/larpcity/larp/pull/5356), [#5065](https://github.com/larpcity/larp/pull/5065).
+- A read unlock of the write-combined heap no longer ends an open write lock at the same address. LarpCity [#5466](https://github.com/larpcity/larp/pull/5466).
+- The loader forgets a cached answer about the next code page after 4096 uses, so a page freed or reprotected since cannot fault in the exception handler. LarpCity [#4362](https://github.com/larpcity/larp/pull/4362).
+- Pipeline cache files are synced to disk before they are renamed into place, and an empty one is converted again instead of kept as a hit. LarpCity [#4355](https://github.com/larpcity/larp/pull/4355).
+- The warm manifest (the list of pipelines described at start) is kept when larp's own folders move, or when `LARP_STALL_S`, `LARP_STACKS`, `LARP_STACKS_AT_KILL` or `LARP_TITLE_WATCHDOG` is set. It also tells D3D12 runtimes apart by their contents. LarpCity [#3899](https://github.com/larpcity/larp/pull/3899), [#3772](https://github.com/larpcity/larp/pull/3772), [#3062](https://github.com/larpcity/larp/pull/3062).
+
+### Fidelity
+- Hair fix follow-up: a texture the game makes at the address of a released hair colour texture is no longer taken for one, so its copies are read when the list is submitted, as any other's. `LARP_HAIR_TABLES=0` still turns the hair fix off, and so does profile [2] Safe.
+
+### Diagnostics
+- A `session watch` line in `play.log` once a minute: frame rate and GPU wait beside the session's best minute, and the layer's memory by pool, with a warning when the GPU wait jumps. The memory lines now end with the process and system commit. `LARP_SESSION_WATCH=0` turns the session watch off. From LarpCity v1.3.1. The opt-in `LARP_RESIDENCY_ALIAS_POOL` from the same change is left out: Mimesis already gives the shared alias pool high residency priority.
+
+If missions or loads still stutter, say so in an issue with your GPU, driver, RAM and page file size, and the `commit` and `session watch` lines from your `play.log`.
+
 ## [1.1.0-rc.2] - 2026-12-12
 
 Pre-release for testing: 1.1.0-rc.1 plus a fix for flickering hair. Extract it over a larp v1.3.0 `Larp\` folder, or over Mimesis 1.0.0 or 1.1.0-rc.1.

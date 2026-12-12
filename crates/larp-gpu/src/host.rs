@@ -1304,6 +1304,7 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::heaps::trim_idle();
     reclaim_over_budget(now, false);
 }
 

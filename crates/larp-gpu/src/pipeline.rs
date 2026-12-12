@@ -976,6 +976,7 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+pub(crate) use make::{DRAWN_LOW_COMMIT_HEADROOM_BYTES, commit_headroom_bytes};
 mod created;
 pub(crate) mod host;
 mod known;

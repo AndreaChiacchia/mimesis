@@ -472,7 +472,7 @@ const STARTUP_COMMIT_HEADROOM_BYTES: u64 = 64 << 30;
 const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
 /// Stop retaining additional previously-drawn graphics pipelines once Windows
 /// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
-const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
+pub(crate) const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
 /// Resume that retention once the headroom is back to 6 GiB or more: 2 GiB
 /// above the floor, so a reading near it does not switch the pause on and
 /// off every sample (#2446).
@@ -918,6 +918,12 @@ fn entry_offsets(bytes: usize, entry: usize, next: impl Fn(usize) -> u32) -> Vec
         at += step;
     }
     out
+}
+
+/// Current Windows growable system commit headroom (including system-managed
+/// page-file growth ceiling), in bytes. `None` when the OS query fails.
+pub(crate) fn commit_headroom_bytes() -> Option<u64> {
+    SystemCommit::sample().map(|c| c.headroom())
 }
 
 impl SystemCommit {

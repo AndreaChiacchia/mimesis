@@ -200,28 +200,32 @@ const HELD: Duration = Duration::from_millis(50);
 struct Look {
     frame: u64,
     at: Option<Instant>,
+    sampled_at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> =
+    Mutex::new(Look { frame: 0, at: None, sampled_at: None, figures: None, heaps: 0 });
 
-/// The figures of this frame and the streamed textures' heaps' bytes at the
-/// look that gave them; the system is asked at the first call of a frame
+/// The figures of this frame, the streamed textures' heaps' bytes at the
+/// look that gave them, and the instant stamped right before
+/// `host.video_memory()` ran; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none,
 /// or no host is made yet (the frame line's telemetry asks too, and must
 /// not make one).
-fn look() -> (Option<Figures>, u64) {
+fn look_with_at() -> (Option<Figures>, u64, Option<Instant>) {
     // Before the look is kept: a later caller with a host gets its own.
     let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
+        return (None, 0, None);
     };
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return (l.figures, l.heaps, l.sampled_at);
     }
     let asked = ASKED.load(Relaxed);
+    let sampled_at = Instant::now();
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
@@ -229,18 +233,31 @@ fn look() -> (Option<Figures>, u64) {
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
-    (l.frame, l.at) = (frame, Some(Instant::now()));
+    (l.frame, l.at, l.sampled_at) = (frame, Some(Instant::now()), Some(sampled_at));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    (l.figures, l.heaps, l.sampled_at)
+}
+
+fn look() -> (Option<Figures>, u64) {
+    let (figures, heaps, _) = look_with_at();
+    (figures, heaps)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().0
+}
+
+/// Like [`figures`], paired with the [`Instant`] taken immediately before
+/// querying DXGI video memory so callers can tell which allocations were
+/// already reflected in `Figures::used`.
+pub(crate) fn figures_with_sampled_at() -> Option<(Figures, Instant)> {
+    let (figures, _, sampled_at) = look_with_at();
+    Some((figures?, sampled_at?))
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`

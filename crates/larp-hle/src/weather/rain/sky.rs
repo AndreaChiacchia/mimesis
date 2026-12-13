@@ -516,6 +516,12 @@ pub(super) fn advance(
     if mode == Mode::Off {
         return Look::Quiet;
     }
+    // A table left alone as unwritable is left alone only while its print is seen without
+    // a break: a missing table or another print ends that, and the print can come back
+    // with a table that takes the write.
+    if state.unwritable.is_some_and(|blocked| blocked != print) {
+        state.unwritable = None;
+    }
     if print.table == 0 || print.count == 0 || print.presets == 0 {
         state.last = Some(print);
         return Look::NotLoaded;
@@ -636,8 +642,9 @@ pub(super) enum Settled {
 /// After a [`Look::Write`] of `changes` at `print`: what the attempt under
 /// the script mutex gave (`None`: not taken, another thread holds it), with
 /// the six types shown then. A type to change shown since the look starts
-/// the wait again from `now` ([`still_held`]); what was written becomes the
-/// change made.
+/// the wait again from `now` ([`still_held`]); so does a type still shown
+/// once the mutex lost here is free again, as for a mutex held at the look.
+/// What was written becomes the change made.
 pub(super) fn settle(
     state: &mut State,
     print: Print,
@@ -655,8 +662,17 @@ pub(super) fn settle(
             state.refused = Some(print);
             Settled::Again
         }
-        // Taken by another thread since the look, or the table moved: look again in a while.
-        None | Some((Locked::Changed, _)) => {
+        // Taken by another thread since the look: as for a mutex held at the look, the wait
+        // for a type shown counts again from the next look that finds it free (a deadline
+        // already past must not let that look write under the type).
+        None => {
+            state.held = None;
+            state.affected = None;
+            state.refused = Some(print);
+            Settled::Again
+        }
+        // The table moved, or the plan differs: look again in a while.
+        Some((Locked::Changed, _)) => {
             state.refused = Some(print);
             Settled::Again
         }
@@ -1616,6 +1632,174 @@ mod tests {
                 advance(&f, &mut state, p, never, Owner::Free, s(k), Mode::Base),
                 Look::Kept
             );
+        }
+    }
+
+    /// The entries whose bytes differ between two snapshots of a fake; a byte changed
+    /// anywhere but an entry's preset pointer fails the test.
+    fn entries_changed(before: &BTreeMap<usize, u8>, after: &BTreeMap<usize, u8>) -> Vec<usize> {
+        assert_eq!(before.len(), after.len());
+        let mut out: Vec<usize> = before
+            .iter()
+            .filter(|&(at, b)| after.get(at) != Some(b))
+            .map(|(&at, _)| {
+                assert!(
+                    (TABLE..TABLE + TYPES as usize * ENTRY).contains(&at)
+                        && (PRESET..PRESET + 8).contains(&((at - TABLE) % ENTRY)),
+                    "{at:#x}: not a preset pointer"
+                );
+                (at - TABLE) / ENTRY
+            })
+            .collect();
+        out.dedup();
+        out
+    }
+
+    /// DRIZZLE (60) and SHOWER (61) draw the presets of their base types (7, 12).
+    fn assert_rain_presets(f: &Fake) {
+        assert_eq!(preset_of(f, 60), preset_of(f, 7));
+        assert_eq!(preset_of(f, 61), preset_of(f, 12));
+    }
+
+    /// DRIZZLE shown its 120 s; the look finds the mutex free, but another thread takes it
+    /// before the write: nothing written, and the wait starts again once the mutex is free
+    /// (from 121 s to 241 s), not from the deadline already past. Gone by then instead,
+    /// DRIZZLE lets the next look write.
+    #[test]
+    fn losing_the_final_lock_restarts_the_visible_type_wait() {
+        let t0 = Instant::now();
+        let s = |k| secs(t0, k);
+        let (mut f, p) = fake();
+        let mut state = primed(&mut f, p, DRIZZLE, s(0));
+        let before = f.bytes.clone();
+        for k in [0, 119] {
+            assert_eq!(
+                frame(&mut f, &mut state, p, DRIZZLE, Owner::Free, s(k)),
+                (Look::Wait(Wait::Shown), 0),
+                "at {k} s"
+            );
+        }
+        let (look, wrote) = attempt(&mut f, &mut state, p, DRIZZLE, None, Owner::Free, s(120));
+        assert!(
+            matches!(look, Look::Write(ref c) if c.len() == 2),
+            "{look:?}"
+        );
+        assert_eq!(wrote, 0);
+        assert_eq!((state.held, state.affected), (None, None));
+        assert!(state.done.is_none());
+        assert_eq!(f.bytes, before);
+        assert_eq!(
+            frame(&mut f, &mut state, p, DRIZZLE, Owner::Free, s(120)),
+            (Look::Quiet, 0)
+        );
+        for k in [121, 180, 240] {
+            assert_eq!(
+                frame(&mut f, &mut state, p, DRIZZLE, Owner::Free, s(k)),
+                (Look::Wait(Wait::Shown), 0),
+                "at {k} s"
+            );
+            assert_eq!(f.bytes, before);
+        }
+        let (look, wrote) = frame(&mut f, &mut state, p, DRIZZLE, Owner::Free, s(241));
+        assert!(matches!(look, Look::Write(_)));
+        assert_eq!(wrote, 2);
+        assert_eq!(entries_changed(&before, &f.bytes), vec![60, 61]);
+        assert_rain_presets(&f);
+        let after = f.bytes.clone();
+        assert_eq!(
+            frame(&mut f, &mut state, p, DRIZZLE, Owner::Free, s(242)),
+            (Look::Kept, 0)
+        );
+        assert_eq!(f.bytes, after);
+
+        // DRIZZLE gone by the next look: written then.
+        let (mut f, p) = fake();
+        let mut state = primed(&mut f, p, DRIZZLE, s(0));
+        let before = f.bytes.clone();
+        for k in [0, 119] {
+            assert_eq!(
+                frame(&mut f, &mut state, p, DRIZZLE, Owner::Free, s(k)).0,
+                Look::Wait(Wait::Shown)
+            );
+        }
+        assert_eq!(
+            attempt(&mut f, &mut state, p, DRIZZLE, None, Owner::Free, s(120)).1,
+            0
+        );
+        assert_eq!(f.bytes, before);
+        assert_eq!(
+            frame(&mut f, &mut state, p, NONE, Owner::Free, s(120)),
+            (Look::Quiet, 0)
+        );
+        assert_eq!(frame(&mut f, &mut state, p, NONE, Owner::Free, s(121)).1, 2);
+        assert_eq!(entries_changed(&before, &f.bytes), vec![60, 61]);
+        assert_rain_presets(&f);
+        assert_eq!(
+            frame(&mut f, &mut state, p, NONE, Owner::Free, s(122)),
+            (Look::Kept, 0)
+        );
+    }
+
+    /// A table left alone for an entry that would not take a write is looked at again
+    /// once its print is seen to change: unloaded, or another table, then the same print
+    /// back. Seen without a break, it stays left alone even once writable.
+    #[test]
+    fn a_reloaded_table_can_reuse_a_refused_print() {
+        let t0 = Instant::now();
+        let s = |k| secs(t0, k);
+        let (_, p) = fake();
+        for (between, look) in [
+            (Print { table: 0, ..p }, Look::NotLoaded),
+            (Print { count: 0, ..p }, Look::NotLoaded),
+            (Print { presets: 0, ..p }, Look::NotLoaded),
+            (
+                Print {
+                    presets: p.presets + 0x1000,
+                    ..p
+                },
+                Look::Unsteady,
+            ),
+        ] {
+            let (mut f, p) = fake();
+            let mut state = primed(&mut f, p, NONE, s(0));
+            let before = f.bytes.clone();
+            f.locked.push(TABLE + 61 * ENTRY + PRESET);
+            let (first, wrote) = frame(&mut f, &mut state, p, NONE, Owner::Free, s(0));
+            assert!(
+                matches!(first, Look::Write(ref c) if c.len() == 2),
+                "{between:?}: {first:?}"
+            );
+            assert_eq!(wrote, 0);
+            assert_eq!(f.bytes, before);
+            assert_eq!(state.unwritable, Some(p));
+            f.locked.clear();
+            assert_eq!(
+                frame(&mut f, &mut state, p, NONE, Owner::Free, s(2)),
+                (Look::Quiet, 0),
+                "{between:?}"
+            );
+            assert_eq!(
+                frame(&mut f, &mut state, between, NONE, Owner::Free, s(3)),
+                (look, 0),
+                "{between:?}"
+            );
+            assert_eq!(f.bytes, before);
+            assert!(state.unwritable.is_none(), "{between:?}");
+            assert_eq!(
+                frame(&mut f, &mut state, p, NONE, Owner::Free, s(4)),
+                (Look::Unsteady, 0)
+            );
+            let (fifth, wrote) = frame(&mut f, &mut state, p, NONE, Owner::Free, s(5));
+            assert!(matches!(fifth, Look::Write(_)), "{between:?}: {fifth:?}");
+            assert_eq!(wrote, 2, "{between:?}");
+            assert_eq!(entries_changed(&before, &f.bytes), vec![60, 61]);
+            assert_rain_presets(&f);
+            let after = f.bytes.clone();
+            assert_eq!(
+                frame(&mut f, &mut state, p, NONE, Owner::Free, s(6)),
+                (Look::Kept, 0)
+            );
+            assert_eq!(f.bytes, after);
         }
     }
 

@@ -25,7 +25,10 @@
 //! weather frame (traced on a session's load: no frame ran while it did).
 //! The change is written under the script mutex (which the weather natives
 //! hold while they set a transition) only after the table was seen steady
-//! for two frames and read and planned again under it.
+//! for two frames and read and planned again under it. The types shown
+//! that the change is weighed against are read under the mutex too, held a
+//! moment, once there is something to change; a type to change that comes
+//! to be shown, at a look or under the mutex, starts its wait again.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -276,7 +279,8 @@ pub(super) fn apply(mem: &mut impl Mem, print: &Print, changes: &[Change]) -> Ve
 pub(super) enum Locked {
     /// The table's print moved, or the plan differs: looked at again.
     Changed,
-    /// A type to change has come to be shown: looked at again.
+    /// A type to change that the look did not see shown is shown now: looked
+    /// at again, its wait started again ([`settle`]).
     Shown,
     /// An entry is not writable: nothing written.
     Unwritable,
@@ -285,7 +289,9 @@ pub(super) enum Locked {
 
 /// Under the script mutex, after a [`Look::Write`] of `planned` looked at
 /// with `print` and `shown`: the table read again (`again`, `shown_now`) and
-/// planned again, then written, all or none.
+/// planned again, then written, all or none. Nothing is written while a
+/// type to change is shown now that was not at the look, whatever else is
+/// shown (in any of the six slots, once or twice).
 pub(super) fn write_locked(
     mem: &mut impl Mem,
     print: Print,
@@ -304,8 +310,11 @@ pub(super) fn write_locked(
     if changes != planned {
         return Locked::Changed;
     }
-    let showing = |s: &[i64; 6]| changes.iter().any(|c| s.contains(&(c.index as i64)));
-    if showing(&shown_now) && !showing(&shown) {
+    let newly_shown = changes.iter().any(|change| {
+        let index = change.index as i64;
+        shown_now.contains(&index) && !shown.contains(&index)
+    });
+    if newly_shown {
         return Locked::Shown;
     }
     match apply(mem, &again, &changes) {
@@ -373,6 +382,9 @@ pub(super) struct State {
     refused: Option<Print>,
     /// Since when a change waits for its type to leave the weather shown.
     held: Option<Instant>,
+    /// The types to change seen shown when the wait last looked ([`affected`]),
+    /// for the wait to start again when one more is shown.
+    affected: Option<[i64; 6]>,
     /// A table with an entry that would not take a write: left alone until
     /// its print changes.
     unwritable: Option<Print>,
@@ -386,6 +398,7 @@ impl State {
             checked: None,
             refused: None,
             held: None,
+            affected: None,
             unwritable: None,
         }
     }
@@ -440,15 +453,62 @@ pub(super) enum Look {
     Write(Vec<Change>),
 }
 
+/// The slots of `shown` that hold a type `changes` changes, -1 the others;
+/// `None` where no slot does.
+fn affected(changes: &[Change], shown: &[i64; 6]) -> Option<[i64; 6]> {
+    let mut out = [-1; 6];
+    for (slot, &index) in out.iter_mut().zip(shown) {
+        if index >= 0 && changes.iter().any(|c| c.index as i64 == index) {
+            *slot = index;
+        }
+    }
+    out.iter().any(|&i| i >= 0).then_some(out)
+}
+
+/// Whether a change still waits for the types to change that are shown
+/// (`seen`, [`affected`]'s) at `now`. One wait for the whole change, up to
+/// [`HOLD_AT_MOST`]: started at the first such type seen, and again at any
+/// type seen that was not the last time; kept while the same types, or
+/// some of them, stay shown (in any slot); over, and forgotten, once none
+/// is.
+fn still_held(state: &mut State, seen: Option<[i64; 6]>, now: Instant) -> bool {
+    let Some(seen) = seen else {
+        state.held = None;
+        state.affected = None;
+        return false;
+    };
+    let one_more = state
+        .affected
+        .is_none_or(|was| seen.iter().any(|&i| i >= 0 && !was.contains(&i)));
+    if one_more || state.held.is_none() {
+        if state.held.is_none() {
+            tracing::info!(
+                "weather rain sky: the weather shown is a rain type; waiting for it to go"
+            );
+        } else {
+            tracing::debug!(
+                "weather rain sky: another rain type to change is shown; waiting again"
+            );
+        }
+        state.held = Some(now);
+    }
+    state.affected = Some(seen);
+    state
+        .held
+        .is_some_and(|since| now.duration_since(since) < HOLD_AT_MOST)
+}
+
 /// One frame's look at the table, from what `step` read of the title: the
-/// table's `print`, the six types `shown` (the blend's two, the
-/// transition's target, the pin, the script's pair; -1 none), the script
-/// mutex's holder and the time. Writes nothing.
+/// table's `print`, the script mutex's holder and the time; and `shown`,
+/// which reads the six types shown (the blend's two, the transition's
+/// target, the pin, the script's pair; -1 none) under the script mutex,
+/// called only once there is something to change and the mutex is not seen
+/// held elsewhere (`None`: taken elsewhere meanwhile). Writes nothing.
 pub(super) fn advance(
     mem: &impl Mem,
     state: &mut State,
     print: Print,
-    shown: [i64; 6],
+    shown: impl FnOnce() -> Option<[i64; 6]>,
     mutex: Owner,
     now: Instant,
     mode: Mode,
@@ -491,6 +551,7 @@ pub(super) fn advance(
     if !steady {
         // Another table: a wait for a type shown starts again with it.
         state.held = None;
+        state.affected = None;
         return Look::Unsteady;
     }
     if state.unwritable == Some(print) {
@@ -515,7 +576,9 @@ pub(super) fn advance(
             Look::Quiet
         }
         Ok(changes) => {
-            if mutex == Owner::Other {
+            // Held elsewhere: at the look, or when the types shown are read under it.
+            let shown = if mutex == Owner::Other { None } else { shown() };
+            let Some(shown) = shown else {
                 if !said {
                     tracing::debug!(
                         "weather rain sky: the script mutex is held elsewhere; waiting"
@@ -524,21 +587,14 @@ pub(super) fn advance(
                 state.refused = Some(print);
                 // The wait for a type shown counts only while the mutex is free.
                 state.held = None;
+                state.affected = None;
                 return Look::Wait(Wait::Mutex);
-            }
+            };
             // A sky changed under the weather shown cuts at once, and its textures may wait
             // for the next transition: wait for it to go, up to HOLD_AT_MOST, then change.
-            if changes.iter().any(|c| shown.contains(&(c.index as i64))) {
-                let since = *state.held.get_or_insert_with(|| {
-                    tracing::info!(
-                        "weather rain sky: the weather shown is a rain type; waiting for it to go"
-                    );
-                    now
-                });
-                if now.duration_since(since) < HOLD_AT_MOST {
-                    state.refused = Some(print);
-                    return Look::Wait(Wait::Shown);
-                }
+            if still_held(state, affected(&changes, &shown), now) {
+                state.refused = Some(print);
+                return Look::Wait(Wait::Shown);
             }
             Look::Write(changes)
         }
@@ -561,8 +617,54 @@ pub(super) fn record(state: &mut State, print: Print, written: Vec<Change>, now:
         return;
     }
     state.held = None;
+    state.affected = None;
     state.done = Some((print, written));
     state.checked = Some(now);
+}
+
+/// How a [`Look::Write`] ended ([`settle`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Settled {
+    /// Written, and recorded as the change made.
+    Written(Vec<Change>),
+    /// Nothing written: looked at again once a [`CHECK_EVERY`].
+    Again,
+    /// An entry would not take a write: this table is left alone.
+    Unwritable,
+}
+
+/// After a [`Look::Write`] of `changes` at `print`: what the attempt under
+/// the script mutex gave (`None`: not taken, another thread holds it), with
+/// the six types shown then. A type to change shown since the look starts
+/// the wait again from `now` ([`still_held`]); what was written becomes the
+/// change made.
+pub(super) fn settle(
+    state: &mut State,
+    print: Print,
+    changes: &[Change],
+    attempt: Option<(Locked, [i64; 6])>,
+    now: Instant,
+) -> Settled {
+    match attempt {
+        Some((Locked::Written(written), _)) => {
+            record(state, print, written.clone(), now);
+            Settled::Written(written)
+        }
+        Some((Locked::Shown, shown_now)) => {
+            still_held(state, affected(changes, &shown_now), now);
+            state.refused = Some(print);
+            Settled::Again
+        }
+        // Taken by another thread since the look, or the table moved: look again in a while.
+        None | Some((Locked::Changed, _)) => {
+            state.refused = Some(print);
+            Settled::Again
+        }
+        Some((Locked::Unwritable, _)) => {
+            state.unwritable = Some(print);
+            Settled::Unwritable
+        }
+    }
 }
 
 /// # Safety
@@ -598,15 +700,6 @@ unsafe fn shown(t: &WeatherRain, base: usize) -> [i64; 6] {
     }
 }
 
-/// # Safety
-/// The checked image at `base`.
-unsafe fn script_mutex(t: &WeatherRain, base: usize) -> Owner {
-    // SAFETY: the caller's promise; the mutex is an image global of the checked build, its
-    // lock word 8 bytes aligned (read in one load).
-    let word = unsafe { super::read::<u64>(base, t.script_mutex) };
-    owner_of(word, this_thread())
-}
-
 #[cfg(windows)]
 pub(super) fn this_thread() -> u32 {
     // SAFETY: no arguments, no state.
@@ -634,35 +727,42 @@ pub(super) unsafe fn step(t: &WeatherRain, base: usize, mode: Mode) {
         return;
     };
     let state = &mut *guard;
+    let at = Instant::now();
     // SAFETY: the caller's promise.
-    let (now, shown_then, mutex) =
-        unsafe { (print(t, base), shown(t, base), script_mutex(t, base)) };
+    let (now, mutex) = unsafe { (print(t, base), super::script_owner(t, base)) };
     let mut mem = Title;
-    let Look::Write(changes) = advance(&mem, state, now, shown_then, mutex, Instant::now(), mode)
-    else {
+    // The types shown, read with the script mutex held a moment (the weather natives hold it
+    // while they set a transition), only once there is something to change; taken without
+    // waiting, let go before the write takes it again.
+    let mut shown_then = None;
+    let shown_held = || {
+        // SAFETY: the caller's promise; the script mutex is held while they are read.
+        let shown = unsafe { with_script_lock(t, base, || shown(t, base)) };
+        shown_then = shown;
+        shown
+    };
+    let Look::Write(changes) = advance(&mem, state, now, shown_held, mutex, at, mode) else {
         return;
     };
-    // The table is read again and written under the script mutex, which the weather natives
-    // hold while they set a transition; taken without waiting.
+    let Some(shown_then) = shown_then else {
+        return;
+    };
+    // The table is read again and written under the script mutex, taken without waiting.
     let under_lock = || {
         // SAFETY: the caller's promise; the script mutex is held.
         let (again, shown_now) = unsafe { (print(t, base), shown(t, base)) };
-        write_locked(&mut mem, now, &changes, shown_then, again, shown_now, mode)
+        let locked = write_locked(&mut mem, now, &changes, shown_then, again, shown_now, mode);
+        (locked, shown_now)
     };
     // SAFETY: the caller's promise.
-    let locked = unsafe { with_script_lock(t, base, under_lock) };
-    let written = match locked {
-        Some(Locked::Written(w)) => w,
-        // Taken by another thread since the look, or the table moved: look again in a while.
-        None | Some(Locked::Changed | Locked::Shown) => {
-            state.refused = Some(now);
-            return;
-        }
-        Some(Locked::Unwritable) => {
+    let attempt = unsafe { with_script_lock(t, base, under_lock) };
+    let written = match settle(state, now, &changes, attempt, at) {
+        Settled::Written(w) => w,
+        Settled::Again => return,
+        Settled::Unwritable => {
             tracing::warn!(
                 "weather rain sky: a type entry is not writable; nothing changed, this table is left alone"
             );
-            state.unwritable = Some(now);
             return;
         }
     };
@@ -691,7 +791,6 @@ pub(super) unsafe fn step(t: &WeatherRain, base: usize, mode: Mode) {
             ""
         }
     );
-    record(state, now, written, Instant::now());
 }
 
 #[cfg(test)]
@@ -890,8 +989,8 @@ mod tests {
 
     const NONE: [i64; 6] = [59, 59, -1, -1, -1, -1];
 
-    /// One frame as `step` runs it, with the lock's work counted: the look, and the
-    /// writes made.
+    /// One frame as `step` runs it, the same types shown at the look and under the
+    /// mutex: the look, and the writes made.
     fn frame(
         f: &mut Fake,
         state: &mut State,
@@ -900,12 +999,34 @@ mod tests {
         mutex: Owner,
         at: Instant,
     ) -> (Look, usize) {
-        let look = advance(f, state, print, shown, mutex, at, Mode::Base);
+        attempt(f, state, print, shown, Some(shown), mutex, at)
+    }
+
+    /// One frame as `step` runs it: the look with `shown` (read under the mutex); then,
+    /// for a write, the attempt under the mutex with `under_lock` shown by then (`None`:
+    /// the mutex taken by another thread since the look), through `write_locked` and
+    /// `settle`. The look, and the writes made.
+    fn attempt(
+        f: &mut Fake,
+        state: &mut State,
+        print: Print,
+        shown: [i64; 6],
+        under_lock: Option<[i64; 6]>,
+        mutex: Owner,
+        at: Instant,
+    ) -> (Look, usize) {
+        let look = advance(&*f, state, print, || Some(shown), mutex, at, Mode::Base);
         let mut wrote = 0;
         if let Look::Write(changes) = &look {
-            let written = apply(f, &print, changes);
-            wrote = written.len();
-            record(state, print, written, at);
+            let tried = under_lock.map(|shown_now| {
+                (
+                    write_locked(f, print, changes, shown, print, shown_now, Mode::Base),
+                    shown_now,
+                )
+            });
+            if let Settled::Written(w) = settle(state, print, changes, tried, at) {
+                wrote = w.len();
+            }
         }
         (look, wrote)
     }
@@ -1138,6 +1259,364 @@ mod tests {
         // Shown at the look too (waited its most): written.
         let w = write_locked(&mut f, p, &planned, now_shown, p, now_shown, Mode::Base);
         assert!(matches!(w, Locked::Written(ref c) if c.len() == 2), "{w:?}");
+    }
+
+    /// Under the mutex, a type to change shown that the look did not see refuses the
+    /// whole change, the memory untouched: none shown then 61, 60 then 61, 60 then both.
+    #[test]
+    fn under_the_lock_each_type_newly_shown_refuses_the_change() {
+        for (at_look, now) in [
+            (NONE, [59, 59, 61, -1, -1, -1]),
+            ([59, 60, -1, -1, -1, -1], [59, 61, -1, -1, -1, -1]),
+            ([59, 60, -1, -1, -1, -1], [61, 60, -1, -1, -1, -1]),
+            ([60, 60, 60, -1, -1, -1], [60, 60, 61, -1, -1, -1]),
+        ] {
+            let (mut f, p) = fake();
+            let planned = plan(&f, &p, Mode::Base).unwrap();
+            let (sixty, sixty_one) = (preset_of(&f, 60), preset_of(&f, 61));
+            let before = f.bytes.clone();
+            assert_eq!(
+                write_locked(&mut f, p, &planned, at_look, p, now, Mode::Base),
+                Locked::Shown,
+                "{at_look:?} then {now:?}"
+            );
+            assert_eq!((preset_of(&f, 60), preset_of(&f, 61)), (sixty, sixty_one));
+            assert_eq!(f.bytes, before);
+        }
+    }
+
+    /// Under the mutex, a type already seen shown that moves slot, shows twice, or stays
+    /// while another leaves, and a type not to change, refuse nothing.
+    #[test]
+    fn under_the_lock_a_type_seen_at_the_look_or_one_not_changed_refuses_nothing() {
+        for (at_look, now) in [
+            ([60, 59, -1, -1, -1, -1], [59, 60, -1, -1, -1, -1]),
+            ([59, 60, -1, -1, -1, -1], [60, 60, -1, -1, -1, -1]),
+            ([61, 60, -1, -1, -1, -1], [59, 60, -1, -1, -1, -1]),
+            ([59, 60, -1, -1, -1, -1], [36, 60, 45, -1, -1, -1]),
+            (NONE, [36, 45, 58, 59, -1, -1]),
+        ] {
+            let (mut f, p) = fake();
+            let planned = plan(&f, &p, Mode::Base).unwrap();
+            let w = write_locked(&mut f, p, &planned, at_look, p, now, Mode::Base);
+            assert!(
+                matches!(w, Locked::Written(ref c) if c.len() == 2),
+                "{at_look:?} then {now:?}: {w:?}"
+            );
+        }
+    }
+
+    const DRIZZLE: [i64; 6] = [59, 60, -1, -1, -1, -1];
+    const BOTH: [i64; 6] = [61, 60, -1, -1, -1, -1];
+
+    fn secs(t0: Instant, k: u64) -> Instant {
+        t0 + Duration::from_secs(k)
+    }
+
+    /// The table seen once, so that the next look is the first that may write.
+    fn primed(f: &mut Fake, p: Print, shown: [i64; 6], t0: Instant) -> State {
+        let mut state = State::new();
+        assert_eq!(
+            frame(f, &mut state, p, shown, Owner::Free, t0).0,
+            Look::Unsteady
+        );
+        state
+    }
+
+    /// Drizzle shown from 0 s; at 120 s the write finds Shower shown too under the mutex:
+    /// refused, and the wait starts again from then, through every retry, until 240 s.
+    #[test]
+    fn a_type_newly_shown_under_the_lock_starts_the_wait_again() {
+        let (mut f, p) = fake();
+        let t0 = Instant::now();
+        let s = |k| secs(t0, k);
+        let mut state = primed(&mut f, p, DRIZZLE, s(0));
+        let before = f.bytes.clone();
+        assert_eq!(
+            frame(&mut f, &mut state, p, DRIZZLE, Owner::Free, s(0)).0,
+            Look::Wait(Wait::Shown)
+        );
+        assert_eq!(
+            frame(&mut f, &mut state, p, DRIZZLE, Owner::Free, s(119)).0,
+            Look::Wait(Wait::Shown)
+        );
+        let (look, wrote) = attempt(
+            &mut f,
+            &mut state,
+            p,
+            DRIZZLE,
+            Some(BOTH),
+            Owner::Free,
+            s(120),
+        );
+        assert!(matches!(look, Look::Write(_)));
+        assert_eq!(wrote, 0);
+        assert_eq!(f.bytes, before);
+        // Looked at again once a second, as before.
+        assert_eq!(
+            frame(&mut f, &mut state, p, BOTH, Owner::Free, s(120)).0,
+            Look::Quiet
+        );
+        for k in [121, 180, 239] {
+            assert_eq!(
+                frame(&mut f, &mut state, p, BOTH, Owner::Free, s(k)),
+                (Look::Wait(Wait::Shown), 0),
+                "at {k} s"
+            );
+        }
+        assert_eq!(f.bytes, before);
+        let (look, wrote) = frame(&mut f, &mut state, p, BOTH, Owner::Free, s(240));
+        assert!(matches!(look, Look::Write(ref c) if c.len() == 2));
+        assert_eq!(wrote, 2);
+        assert_eq!(preset_of(&f, 60), PRESET_AT + 7 * 0x200);
+        assert_eq!(preset_of(&f, 61), PRESET_AT + 12 * 0x200);
+        assert_eq!(
+            frame(&mut f, &mut state, p, BOTH, Owner::Free, s(245)),
+            (Look::Kept, 0)
+        );
+    }
+
+    /// Shower first seen between looks starts the wait again at that look; once neither
+    /// type is shown, the next look writes.
+    #[test]
+    fn a_type_newly_shown_at_a_look_starts_the_wait_again_and_leaving_ends_it() {
+        let t0 = Instant::now();
+        let s = |k| secs(t0, k);
+        let (mut f, p) = fake();
+        let mut state = primed(&mut f, p, DRIZZLE, s(0));
+        let before = f.bytes.clone();
+        for (k, shown) in [(0, DRIZZLE), (50, BOTH), (120, BOTH), (169, BOTH)] {
+            assert_eq!(
+                frame(&mut f, &mut state, p, shown, Owner::Free, s(k)),
+                (Look::Wait(Wait::Shown), 0),
+                "at {k} s"
+            );
+        }
+        assert_eq!(f.bytes, before);
+        assert_eq!(frame(&mut f, &mut state, p, BOTH, Owner::Free, s(170)).1, 2);
+
+        let (mut f, p) = fake();
+        let mut state = primed(&mut f, p, DRIZZLE, s(0));
+        assert_eq!(
+            frame(&mut f, &mut state, p, DRIZZLE, Owner::Free, s(0)).0,
+            Look::Wait(Wait::Shown)
+        );
+        assert_eq!(
+            frame(&mut f, &mut state, p, BOTH, Owner::Free, s(50)).0,
+            Look::Wait(Wait::Shown)
+        );
+        assert_eq!(frame(&mut f, &mut state, p, NONE, Owner::Free, s(80)).1, 2);
+    }
+
+    /// A type seen shown that moves slot or shows twice, a type not to change, and one of
+    /// two types leaving keep the first deadline; one coming back starts it again.
+    #[test]
+    fn the_same_types_shown_keep_their_deadline() {
+        let t0 = Instant::now();
+        let s = |k| secs(t0, k);
+        let (mut f, p) = fake();
+        let mut state = primed(&mut f, p, DRIZZLE, s(0));
+        for (k, shown) in [
+            (0, DRIZZLE),
+            (30, [60, 59, -1, -1, -1, -1]),
+            (60, [60, 60, -1, -1, -1, -1]),
+            (90, [36, 60, 45, -1, -1, -1]),
+            (119, [-1, -1, -1, -1, -1, 60]),
+        ] {
+            assert_eq!(
+                frame(&mut f, &mut state, p, shown, Owner::Free, s(k)).0,
+                Look::Wait(Wait::Shown),
+                "at {k} s"
+            );
+        }
+        assert_eq!(
+            frame(&mut f, &mut state, p, DRIZZLE, Owner::Free, s(120)).1,
+            2
+        );
+
+        // Both, then Shower leaves: the deadline stays at 120 s.
+        let (mut f, p) = fake();
+        let mut state = primed(&mut f, p, BOTH, s(0));
+        assert_eq!(
+            frame(&mut f, &mut state, p, BOTH, Owner::Free, s(0)).0,
+            Look::Wait(Wait::Shown)
+        );
+        assert_eq!(
+            frame(&mut f, &mut state, p, DRIZZLE, Owner::Free, s(50)).0,
+            Look::Wait(Wait::Shown)
+        );
+        assert_eq!(
+            frame(&mut f, &mut state, p, DRIZZLE, Owner::Free, s(120)).1,
+            2
+        );
+
+        // Shower leaves, then comes back: the wait starts again then.
+        let (mut f, p) = fake();
+        let mut state = primed(&mut f, p, BOTH, s(0));
+        for (k, shown) in [
+            (0, BOTH),
+            (50, DRIZZLE),
+            (60, BOTH),
+            (120, BOTH),
+            (179, DRIZZLE),
+        ] {
+            assert_eq!(
+                frame(&mut f, &mut state, p, shown, Owner::Free, s(k)).0,
+                Look::Wait(Wait::Shown),
+                "at {k} s"
+            );
+        }
+        assert_eq!(
+            frame(&mut f, &mut state, p, DRIZZLE, Owner::Free, s(180)).1,
+            2
+        );
+
+        // Only types not to change shown: no wait at all.
+        let unrelated = [36, 45, 59, -1, -1, -1];
+        let (mut f, p) = fake();
+        let mut state = primed(&mut f, p, unrelated, s(0));
+        assert_eq!(
+            frame(&mut f, &mut state, p, unrelated, Owner::Free, s(0)).1,
+            2
+        );
+    }
+
+    /// A table loaded anew does not carry the wait of the one before.
+    #[test]
+    fn a_table_loaded_anew_starts_its_own_wait() {
+        let t0 = Instant::now();
+        let s = |k| secs(t0, k);
+        let (mut f, p) = fake();
+        let mut state = primed(&mut f, p, DRIZZLE, s(0));
+        assert_eq!(
+            frame(&mut f, &mut state, p, DRIZZLE, Owner::Free, s(0)).0,
+            Look::Wait(Wait::Shown)
+        );
+        let anew = Print {
+            presets: p.presets + 0x1000,
+            ..p
+        };
+        assert_eq!(
+            frame(&mut f, &mut state, anew, DRIZZLE, Owner::Free, s(100)).0,
+            Look::Unsteady
+        );
+        for k in [101, 120, 220] {
+            assert_eq!(
+                frame(&mut f, &mut state, anew, DRIZZLE, Owner::Free, s(k)),
+                (Look::Wait(Wait::Shown), 0),
+                "at {k} s"
+            );
+        }
+        assert_eq!(
+            frame(&mut f, &mut state, anew, DRIZZLE, Owner::Free, s(221)).1,
+            2
+        );
+    }
+
+    /// Free at the look, taken by another thread before the write: nothing written, and
+    /// a later look, once the mutex is free, writes.
+    #[test]
+    fn a_mutex_taken_after_the_look_writes_nothing_until_a_later_look() {
+        let t0 = Instant::now();
+        let s = |k| secs(t0, k);
+        let (mut f, p) = fake();
+        let mut state = primed(&mut f, p, NONE, s(0));
+        let before = f.bytes.clone();
+        let (look, wrote) = attempt(&mut f, &mut state, p, NONE, None, Owner::Free, s(0));
+        assert!(matches!(look, Look::Write(_)));
+        assert_eq!(wrote, 0);
+        assert_eq!(f.bytes, before);
+        assert_eq!(
+            frame(&mut f, &mut state, p, NONE, Owner::Free, s(0)).0,
+            Look::Quiet
+        );
+        assert_eq!(frame(&mut f, &mut state, p, NONE, Owner::Free, s(1)).1, 2);
+    }
+
+    /// The types shown are read under the mutex only for a change to make: not for a
+    /// table still being built, refused, held elsewhere at the look, or already changed.
+    /// Taken elsewhere while they would be read, the change waits as for a mutex held.
+    #[test]
+    fn the_types_shown_are_read_under_the_mutex_only_for_a_change_to_make() {
+        let t0 = Instant::now();
+        let s = |k| secs(t0, k);
+        let never = || -> Option<[i64; 6]> { panic!("read under the mutex") };
+        let (f, p) = fake();
+        let mut state = State::new();
+        assert_eq!(
+            advance(&f, &mut state, p, never, Owner::Free, s(0), Mode::Base),
+            Look::Unsteady
+        );
+        assert_eq!(
+            advance(&f, &mut state, p, never, Owner::Other, s(0), Mode::Base),
+            Look::Wait(Wait::Mutex)
+        );
+        let refused = Print { count: 167, ..p };
+        let mut other = State::new();
+        for (k, look) in [(0, Look::Unsteady), (1, Look::Quiet), (2, Look::Quiet)] {
+            assert_eq!(
+                advance(
+                    &f,
+                    &mut other,
+                    refused,
+                    never,
+                    Owner::Free,
+                    s(k),
+                    Mode::Base
+                ),
+                look,
+                "at {k} s"
+            );
+        }
+        // A table with nothing left to change.
+        let (mut written, p) = fake();
+        let changes = plan(&written, &p, Mode::Base).unwrap();
+        assert_eq!(apply(&mut written, &p, &changes).len(), 2);
+        let mut other = State::new();
+        for (k, look) in [(0, Look::Unsteady), (1, Look::Quiet), (2, Look::Quiet)] {
+            assert_eq!(
+                advance(
+                    &written,
+                    &mut other,
+                    p,
+                    never,
+                    Owner::Free,
+                    s(k),
+                    Mode::Base
+                ),
+                look,
+                "at {k} s"
+            );
+        }
+        // Taken elsewhere meanwhile: a wait for the mutex, which also ends a wait for a type
+        // shown.
+        let (mut f, p) = fake();
+        let mut state = primed(&mut f, p, DRIZZLE, s(0));
+        assert_eq!(
+            frame(&mut f, &mut state, p, DRIZZLE, Owner::Free, s(0)).0,
+            Look::Wait(Wait::Shown)
+        );
+        assert_eq!(
+            advance(&f, &mut state, p, || None, Owner::Free, s(100), Mode::Base),
+            Look::Wait(Wait::Mutex)
+        );
+        for k in [101, 220] {
+            assert_eq!(
+                frame(&mut f, &mut state, p, DRIZZLE, Owner::Free, s(k)).0,
+                Look::Wait(Wait::Shown),
+                "at {k} s"
+            );
+        }
+        assert_eq!(
+            frame(&mut f, &mut state, p, DRIZZLE, Owner::Free, s(221)).1,
+            2
+        );
+        for k in [222, 230, 300] {
+            assert_eq!(
+                advance(&f, &mut state, p, never, Owner::Free, s(k), Mode::Base),
+                Look::Kept
+            );
+        }
     }
 
     /// Reads a snapshot of a fake's bytes.

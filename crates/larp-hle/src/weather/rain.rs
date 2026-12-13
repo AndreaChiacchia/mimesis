@@ -16,7 +16,7 @@
 //!   named for rain that draw a sky some type without rain draws get the
 //!   sky preset (+0x28 only) of the base type of their name (`1`), or of
 //!   type N (2-167). Memory only; nothing is saved; a type shown waits up
-//!   to 120 s.
+//!   to 120 s, again from when another type to change is first shown.
 //! - `LARP_WEATHER_RAIN_LINEAR=1` (`rain/linear.rs`,
 //!   `LARP_WEATHER_RAIN_LINEAR_EXP` in [0.25, 1), default 0.5): the rain
 //!   map's coverage value `K` (+0x82C of the density pass's constant block)
@@ -213,20 +213,62 @@ fn try_take(m: &ScriptMutex, me: u32) -> Taken {
     }
 }
 
-/// Runs `f` with the title's script mutex held, if it can be taken without
-/// waiting; `None` (and `f` not run) while another thread holds it.
-///
-/// # Safety
-/// The checked image at `base` (its mutex an 8-byte aligned global), in the
-/// weather task before the weather update.
-unsafe fn with_script_lock<R>(t: &WeatherRain, base: usize, f: impl FnOnce() -> R) -> Option<R> {
-    let at = base + t.script_mutex;
-    if !at.is_multiple_of(8) {
+/// Where the script mutex lies, `rva` past `base`: `None` where the sum
+/// overflows, is null, is not aligned for the lock word, or the mutex would
+/// end past the address space. Reads nothing: the address is checked before
+/// a reference to it is made.
+fn mutex_address(base: usize, rva: usize) -> Option<usize> {
+    let at = base.checked_add(rva)?;
+    if at == 0 || !at.is_multiple_of(std::mem::align_of::<ScriptMutex>()) {
         return None;
     }
-    // SAFETY: the caller's promise: the title's mutex, which its threads change only
-    // through atomic instructions (the word) or as its owner (the count).
-    let m = unsafe { &*(at as *const ScriptMutex) };
+    at.checked_add(std::mem::size_of::<ScriptMutex>())?;
+    Some(at)
+}
+
+/// The script mutex at `at`.
+///
+/// # Safety
+/// `at` is [`mutex_address`]'s for the checked image: the title's mutex, a
+/// global mapped and live while the title runs, which its threads change
+/// only through atomic instructions (the word, the waiters) or as its owner
+/// (the count).
+unsafe fn mutex_at<'a>(at: usize) -> &'a ScriptMutex {
+    // SAFETY: the caller's promise.
+    unsafe { &*(at as *const ScriptMutex) }
+}
+
+/// Who holds the script mutex `m` for a thread `me`: its whole lock word in
+/// one acquire load, as [`try_take`] reads it. Reads only: what decides a
+/// write is the taking, not this.
+fn observe(m: &ScriptMutex, me: u32) -> sky::Owner {
+    sky::owner_of(m.word.load(Ordering::Acquire), me)
+}
+
+/// Who holds the title's script mutex; held elsewhere ([`sky::Owner::Other`])
+/// where its address fails [`mutex_address`], never free.
+///
+/// # Safety
+/// The checked image at `base`.
+unsafe fn script_owner(t: &WeatherRain, base: usize) -> sky::Owner {
+    let Some(at) = mutex_address(base, t.script_mutex) else {
+        return sky::Owner::Other;
+    };
+    // SAFETY: the caller's promise; the address was just checked.
+    observe(unsafe { mutex_at(at) }, sky::this_thread())
+}
+
+/// Runs `f` with the title's script mutex held, if it can be taken without
+/// waiting; `None` (and `f` not run) while another thread holds it, or where
+/// its address fails [`mutex_address`] (nothing read, nothing unlocked).
+///
+/// # Safety
+/// The checked image at `base`, in the weather task before the weather
+/// update.
+unsafe fn with_script_lock<R>(t: &WeatherRain, base: usize, f: impl FnOnce() -> R) -> Option<R> {
+    let at = mutex_address(base, t.script_mutex)?;
+    // SAFETY: the caller's promise; the address was just checked.
+    let m = unsafe { mutex_at(at) };
     if try_take(m, sky::this_thread()) == Taken::No {
         return None;
     }
@@ -602,6 +644,65 @@ mod tests {
         assert_eq!(try_take(&m, 5), Taken::Again);
         assert_eq!(m.word.load(Ordering::Relaxed), 5 << 32 | 1);
         assert_eq!(m.recursion.load(Ordering::Relaxed), 2);
+    }
+
+    /// The observer gives free, this thread's and another's, waiters or none, and
+    /// changes nothing of the mutex.
+    #[test]
+    fn the_observer_reads_the_holder_and_changes_nothing() {
+        for (word, recursion, owner) in [
+            (MUTEX_FREE, 0, sky::Owner::Free),
+            // This thread, alone, then with two waiters.
+            (5 << 32 | 1, 1, sky::Owner::Mine),
+            (5 << 32 | 3, 2, sky::Owner::Mine),
+            // Another thread, alone, then with a waiter.
+            (77 << 32 | 1, 1, sky::Owner::Other),
+            (77 << 32 | 2, 4, sky::Owner::Other),
+        ] {
+            let m = mutex(word, recursion);
+            m._waiters.store(0x1234, Ordering::Relaxed);
+            assert_eq!(observe(&m, 5), owner, "word {word:#x}");
+            assert_eq!(m.word.load(Ordering::Relaxed), word);
+            assert_eq!(m._waiters.load(Ordering::Relaxed), 0x1234);
+            assert_eq!(m.recursion.load(Ordering::Relaxed), recursion);
+        }
+    }
+
+    /// Free at the look, taken by another thread before the write: the taking fails at
+    /// once and leaves the mutex as that thread has it.
+    #[test]
+    fn a_mutex_taken_after_the_look_is_not_waited_for() {
+        let m = mutex(MUTEX_FREE, 0);
+        assert_eq!(observe(&m, 5), sky::Owner::Free);
+        m.word.store(77 << 32 | 1, Ordering::Release);
+        m.recursion.store(1, Ordering::Relaxed);
+        assert_eq!(try_take(&m, 5), Taken::No);
+        assert_eq!(m.word.load(Ordering::Relaxed), 77 << 32 | 1);
+        assert_eq!(m.recursion.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_mutex_address_is_checked_before_it_is_read() {
+        assert_eq!(mutex_address(0x1_4000_0000, 0x10), Some(0x1_4000_0010));
+        // Not aligned for the lock word.
+        assert_eq!(mutex_address(0x1_4000_0000, 0x14), None);
+        assert_eq!(mutex_address(0x1_4000_0001, 0x10), None);
+        // Past the address space, at the sum or at the mutex's end; null.
+        assert_eq!(mutex_address(usize::MAX - 7, 0x10), None);
+        assert_eq!(mutex_address(usize::MAX - 7, 0), None);
+        assert_eq!(mutex_address(0, 0), None);
+
+        // A base that fails the check: nothing is read, `f` does not run, the title's
+        // unlock is not called, and the holder reads as another thread, never free.
+        let t = retail();
+        assert!(t.script_mutex.is_multiple_of(8));
+        for base in [1, usize::MAX] {
+            // SAFETY: the address fails `mutex_address` before anything is read or called.
+            let ran = unsafe { with_script_lock(t, base, || panic!("ran without the mutex")) };
+            assert_eq!(ran, None::<()>);
+            // SAFETY: as above.
+            assert_eq!(unsafe { script_owner(t, base) }, sky::Owner::Other);
+        }
     }
 
     #[test]

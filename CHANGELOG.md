@@ -6,7 +6,7 @@ Before tagging a release, add its section here: `bash tools/release-notes.sh --d
 
 ## [Unreleased]
 
-## [1.1.0-rc.4] - Unreleased
+## [1.1.0-rc.4] - 2026-12-13
 
 Pre-release for testing: 1.1.0-rc.3 plus a reworked heap allocator for GPU buffers, and LarpCity #5618's latest rain updates with Mimesis follow-ups. Extract it over a larp v1.3.0 `Larp\` folder, or over Mimesis 1.0.0 or any 1.1.0 release candidate.
 

@@ -208,6 +208,17 @@ struct Look {
 static LOOK: Mutex<Look> =
     Mutex::new(Look { frame: 0, at: None, sampled_at: None, figures: None, heaps: 0 });
 
+impl Look {
+    /// What this look gave, while it holds for `frame`: the same frame, less
+    /// than [`HELD`] ago. Its instant is the one stamped before the system
+    /// was asked, the same for every read the look is held for.
+    fn held(&self, frame: u64) -> Option<(Option<Figures>, u64, Option<Instant>)> {
+        self.at
+            .is_some_and(|at| self.frame == frame && at.elapsed() < HELD)
+            .then_some((self.figures, self.heaps, self.sampled_at))
+    }
+}
+
 /// The figures of this frame, the streamed textures' heaps' bytes at the
 /// look that gave them, and the instant stamped right before
 /// `host.video_memory()` ran; the system is asked at the first call of a frame
@@ -221,8 +232,8 @@ fn look_with_at() -> (Option<Figures>, u64, Option<Instant>) {
     };
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps, l.sampled_at);
+    if let Some(held) = l.held(frame) {
+        return held;
     }
     let asked = ASKED.load(Relaxed);
     let sampled_at = Instant::now();
@@ -543,5 +554,58 @@ mod overbudget_tests {
         assert!(!tracker.observe(66_000, true, 125.0));
         assert!(!tracker.observe(67_000, true, 125.0));
         assert!(tracker.observe(68_000, true, 125.0));
+    }
+}
+
+/// This fork's card memory margin, which the placed-buffer heaps' burst
+/// spares are kept under (`crate::heaps`), and the instant a held look
+/// carries.
+#[cfg(test)]
+mod margin_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{Figures, HELD, Look};
+
+    #[test]
+    fn the_target_and_reserve_keep_this_forks_margin() {
+        let mib = |n: u64| n << 20;
+        let figures = |budget| Figures { budget, system: budget, used: 0 };
+        // Target: the budget less the larger of a sixteenth and 256 MiB. Reserve: a
+        // sixteenth, between 256 MiB and 1 GiB.
+        for (budget, target, reserve) in [
+            (mib(3_072), mib(2_816), mib(256)),
+            (mib(8_192), mib(7_680), mib(512)),
+            (mib(15_200), mib(14_250), mib(950)),
+            (mib(32_768), mib(30_720), mib(1_024)),
+        ] {
+            let f = figures(budget);
+            assert_eq!((f.target(), f.reserve()), (target, reserve), "a budget of {} MiB", budget >> 20);
+        }
+        // The burst-spare ceilings the heaps' tests are written against.
+        let ceiling = |budget| figures(budget).target() - figures(budget).reserve();
+        assert_eq!(ceiling(mib(15_200)), mib(13_300));
+        assert_eq!(ceiling(mib(8_192)), mib(7_168));
+    }
+
+    #[test]
+    fn a_held_look_keeps_the_instant_it_was_sampled_at() {
+        let sampled_at = Instant::now();
+        let look = Look {
+            frame: 7,
+            at: Some(Instant::now()),
+            sampled_at: Some(sampled_at),
+            figures: Some(Figures { budget: 8 << 30, system: 8 << 30, used: 5 << 30 }),
+            heaps: 3,
+        };
+        for _ in 0..3 {
+            let (figures, heaps, at) = look.held(7).expect("held within its frame");
+            assert_eq!(at, Some(sampled_at), "the sample's instant, not the look's");
+            assert_eq!((figures.map(|f| f.used), heaps), (Some(5 << 30), 3));
+        }
+        assert!(look.held(8).is_none(), "a new frame asks again");
+        let old = Look { at: Instant::now().checked_sub(HELD + Duration::from_millis(1)), ..look };
+        assert!(old.held(7).is_none(), "past HELD it asks again");
+        let never = Look { at: None, ..old };
+        assert!(never.held(7).is_none());
     }
 }

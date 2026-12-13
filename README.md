@@ -13,7 +13,7 @@ Mimesis is a fork of [RedLarp](https://github.com/snakeed/RedLarp), the AMD Rade
 ## Principles
 
 1. **Fidelity first.** The picture, sound and behaviour should match the console. A change that gives up accuracy for speed does not land.
-2. **Then performance and stability, measured.** Optional or riskier changes get a `LARP_*` switch, and the launcher's **Safe** profile turns off the current version's new GPU changes.
+2. **Then performance and stability, measured.** Optional or riskier changes get a `LARP_*` switch, and the launcher's **Safe** profile turns the current version's switches off.
 3. **Faithful ports.** A port keeps its original author and says where it comes from. LarpCity PRs are ported one commit per upstream commit, titled `PR #N: <original title>`. Any difference from the original is written in the commit.
 4. **Honest releases.** Every release says what it does to the shader cache (NONE, PARTIAL or FULL). When a port causes a regression, it is reverted first and fixed afterwards.
 
@@ -27,7 +27,7 @@ Mimesis is a fork of [RedLarp](https://github.com/snakeed/RedLarp), the AMD Rade
 | Profile | When to use it |
 |---|---|
 | [1] Recommended | Start here: the build as it comes. |
-| [2] Safe | The game crashes or misbehaves: turns off the current version's new GPU changes. |
+| [2] Safe | The game crashes or misbehaves: turns off the current version's GPU changes that have a switch. The new GPU buffer heaps have none and stay on. |
 | [3] Foliage fix off | The card is lost while the AMD foliage-outline fix is on. |
 | [4] GPU crash capture | Reporting a lost card: adds D3D12 DRED details to the log. |
 | [5] Measure GPU time | Logs the card's time for each kind of work. |
@@ -50,7 +50,7 @@ On top of larp v1.3.0 (AMD):
 | LarpCity [#2998](https://github.com/larpcity/larp/pull/2998) | Fog tile worklists stay within the visible grid |
 | LarpCity [#3260](https://github.com/larpcity/larp/pull/3260), [#3261](https://github.com/larpcity/larp/pull/3261) | Mirror makeup without glossy or dark-brown faces |
 | LarpCity [#5399](https://github.com/larpcity/larp/pull/5399), [#4910](https://github.com/larpcity/larp/pull/4910), [#4404](https://github.com/larpcity/larp/pull/4404), [#5400](https://github.com/larpcity/larp/pull/5400) | Less stutter when aiming, and in the phone, binoculars and inspect views |
-| LarpCity [#5618](https://github.com/larpcity/larp/pull/5618), ported by zorde23, with two Mimesis follow-ups | Rain from the weather calendar's rain types (`LARP_WEATHER_RAIN_SKY`, `LARP_WEATHER_RAIN_LINEAR`, on by default; off in Safe) |
+| LarpCity [#5618](https://github.com/larpcity/larp/pull/5618), ported by zorde23, with Mimesis follow-ups | Rain from the weather calendar's rain types (`LARP_WEATHER_RAIN_SKY`, `LARP_WEATHER_RAIN_LINEAR`, on by default; off in Safe) |
 | LarpCity [#3450](https://github.com/larpcity/larp/issues/3450), patch by pedrovl97-netizen | Hair, wigs and beards without one-frame colour flashes (`LARP_HAIR_TABLES`, on by default; off in Safe) |
 | Dddokter's heap allocator ([982592ac](https://github.com/Dddokter/larp-upstream/commit/982592ac43b76b116d97a83a521cfc4812aeebd8)), on LarpCity [#4363](https://github.com/larpcity/larp/pull/4363) and [#4620](https://github.com/larpcity/larp/pull/4620) | Fewer GPU buffer heaps created and destroyed in play, a bounded amount kept empty, and a retry after a transient out-of-memory (no switch; on in Safe too) |
 | LarpCity v1.3.1: [#2469](https://github.com/larpcity/larp/pull/2469), [#4499](https://github.com/larpcity/larp/pull/4499), [#4014](https://github.com/larpcity/larp/pull/4014), [#5470](https://github.com/larpcity/larp/pull/5470) and storage, loader and warm-manifest fixes | Less stutter in missions and after loads; the session watch line in `play.log` (`LARP_SESSION_WATCH`) |

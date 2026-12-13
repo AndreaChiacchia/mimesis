@@ -50,8 +50,9 @@ On top of larp v1.3.0 (AMD):
 | LarpCity [#2998](https://github.com/larpcity/larp/pull/2998) | Fog tile worklists stay within the visible grid |
 | LarpCity [#3260](https://github.com/larpcity/larp/pull/3260), [#3261](https://github.com/larpcity/larp/pull/3261) | Mirror makeup without glossy or dark-brown faces |
 | LarpCity [#5399](https://github.com/larpcity/larp/pull/5399), [#4910](https://github.com/larpcity/larp/pull/4910), [#4404](https://github.com/larpcity/larp/pull/4404), [#5400](https://github.com/larpcity/larp/pull/5400) | Less stutter when aiming, and in the phone, binoculars and inspect views |
-| LarpCity [#5618](https://github.com/larpcity/larp/pull/5618) | Rain from the weather calendar's rain types (`LARP_WEATHER_RAIN_SKY`, `LARP_WEATHER_RAIN_LINEAR`, on by default; off in Safe) |
+| LarpCity [#5618](https://github.com/larpcity/larp/pull/5618), ported by zorde23, with two Mimesis follow-ups | Rain from the weather calendar's rain types (`LARP_WEATHER_RAIN_SKY`, `LARP_WEATHER_RAIN_LINEAR`, on by default; off in Safe) |
 | LarpCity [#3450](https://github.com/larpcity/larp/issues/3450), patch by pedrovl97-netizen | Hair, wigs and beards without one-frame colour flashes (`LARP_HAIR_TABLES`, on by default; off in Safe) |
+| Dddokter's heap allocator ([982592ac](https://github.com/Dddokter/larp-upstream/commit/982592ac43b76b116d97a83a521cfc4812aeebd8)), on LarpCity [#4363](https://github.com/larpcity/larp/pull/4363) and [#4620](https://github.com/larpcity/larp/pull/4620) | Fewer GPU buffer heaps created and destroyed in play, a bounded amount kept empty, and a retry after a transient out-of-memory (no switch; on in Safe too) |
 | LarpCity v1.3.1: [#2469](https://github.com/larpcity/larp/pull/2469), [#4499](https://github.com/larpcity/larp/pull/4499), [#4014](https://github.com/larpcity/larp/pull/4014), [#5470](https://github.com/larpcity/larp/pull/5470) and storage, loader and warm-manifest fixes | Less stutter in missions and after loads; the session watch line in `play.log` (`LARP_SESSION_WATCH`) |
 
 The details for each version are in [CHANGELOG.md](CHANGELOG.md).
@@ -107,7 +108,7 @@ The build is `target\release\larp.exe` plus `target\shader-replace\`. The packag
 
 - **[RedLarp](https://github.com/snakeed/RedLarp)** by SnakeD: the base of this fork.
 - **[LarpCity `larp`](https://github.com/larpcity/larp)** and its contributors, together with its own foundations: CNF's original `larp` (`1c2a608`), [VIctory](https://github.com/Marvisak/VIctory) by Marvisak, [Darner](https://github.com/tyr0nsur/Darner), and [XCL](https://github.com/ivall/xcl) by ivall as a behavioural reference.
-- **Ported work:** [sov87](https://github.com/sov87/larp-weather-fix) (weather), [geektechniquestudios](https://github.com/geektechniquestudios/larp) (fog tiles), [dasidk/bandaid](https://github.com/dasidk/bandaid) by way of CNF-KittyGasm (inflate, arena), and the author of every ported LarpCity PR, who stays the author of their commits.
+- **Ported work:** [sov87](https://github.com/sov87/larp-weather-fix) (weather), [Dddokter](https://github.com/Dddokter/larp-upstream) (heap allocator), zorde23 (rain port), [geektechniquestudios](https://github.com/geektechniquestudios/larp) (fog tiles), [dasidk/bandaid](https://github.com/dasidk/bandaid) by way of CNF-KittyGasm (inflate, arena), and the author of every ported LarpCity PR, who stays the author of their commits.
 
 <details>
 <summary>LarpCity community contributors and maintainers</summary>

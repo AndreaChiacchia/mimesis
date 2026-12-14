@@ -2,13 +2,14 @@
 
 The title's weather can stay on one preset (usually clear and sunny), and its season on the first chapter's
 winter, for a whole playthrough. It is the title's own behaviour, on the consoles as here, and the layer does not
-cause it. The `weather_fix` option puts three things right. It is **off by default** and experimental.
+cause it. The `weather_fix` option puts three things right. It is experimental, and in Mimesis **on by default**
+(larpcity/larp ships it off).
 
-## Turning it on
+## Turning it off
 
-- `F10` → *Weather fix* → on (Classic: the Picture page; New Look: Display → Weather), then restart the game, or
-- `weather_fix = on` in `data\7952987A\settings.ini`, or
-- `LARP_WEATHER_FIX=1` (`LARP_WEATHER_FIX=0` forces it off, whatever the file says).
+- `F10` → *Weather fix* → off (Classic: the Picture page; New Look: Display → Weather), then restart the game, or
+- `weather_fix = off` in `data\7952987A\settings.ini`, or
+- `LARP_WEATHER_FIX=0` (`LARP_WEATHER_FIX=1` forces it on, whatever the file says).
 
 It is read once at start. `play.log` then has one line: `weather fix: on for build 1.0.2.1 ...`, or why it was left
 out. On any other game build nothing is read or changed.

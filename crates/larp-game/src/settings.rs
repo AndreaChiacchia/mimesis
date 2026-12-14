@@ -140,7 +140,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
-            Target::WeatherFix => Some("off"),
+            Target::WeatherFix => Some("on"),
             Target::World(World::Weather) => Some("dynamic"),
             Target::World(
                 World::WeatherFrozen

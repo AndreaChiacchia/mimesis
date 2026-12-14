@@ -265,12 +265,6 @@ pub fn run(
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::world(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
-    // The rain switches of the weather calendar (`LARP_WEATHER_RAIN_SKY`,
-    // `LARP_WEATHER_RAIN_LINEAR`, build 1.0.2.1 only), before the title runs, and before
-    // sov87's weather fix, whose detour at the weather update's entry the rain sky's byte
-    // check would refuse.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::weather::install(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.

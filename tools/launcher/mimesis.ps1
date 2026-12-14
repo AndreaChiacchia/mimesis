@@ -38,8 +38,7 @@ $profiles = [ordered]@{
     '1' = @{ Name = 'Recommended'; About = 'this build as it comes (start here)'; Env = @{} }
     '2' = @{ Name = 'Safe'; About = "this version's switchable GPU changes off; the new buffer heaps stay on (try it if the game crashes or misbehaves)"
            Env = @{ LARP_KILLS_GO_ON = '0'; LARP_SCOPED_COPY_BARRIER = '0'; LARP_OVERBUDGET_RECLAIM = '0'; LARP_DETILE_DEFER = '0'
-                 LARP_INFLATE = 'zlib'; LARP_ARENA_KEEP = '0'; LARP_WEATHER_RAIN_SKY = '0'; LARP_WEATHER_RAIN_LINEAR = '0'
-                 LARP_HAIR_TABLES = '0' }; Recompile = $true }
+                 LARP_INFLATE = 'zlib'; LARP_ARENA_KEEP = '0'; LARP_HAIR_TABLES = '0' }; Recompile = $true }
     '3' = @{ Name = 'Foliage fix off'; About = 'only the AMD foliage-outline fix off (if the card is lost with it)'
            Env = @{ LARP_KILLS_GO_ON = '0' }; Recompile = $true }
     '4' = @{ Name = 'GPU crash capture'; About = 'Recommended + D3D12 DRED: a lost card is described in the log'

@@ -9,7 +9,8 @@ cause it. The `weather_fix` option puts three things right. It is experimental, 
 
 - `F10` → *Weather fix* → off (Classic: the Picture page; New Look: Display → Weather), then restart the game, or
 - `weather_fix = off` in `data\7952987A\settings.ini`, or
-- `LARP_WEATHER_FIX=0` (`LARP_WEATHER_FIX=1` forces it on, whatever the file says).
+- `LARP_WEATHER_FIX=0` (`LARP_WEATHER_FIX=1` forces it on, whatever the file says). `mimesis.cmd` clears every
+  `LARP_*` variable set outside it: with the launcher, add the variable to a profile in `bin\mimesis.ps1`.
 
 It is read once at start. `play.log` then has one line: `weather fix: on for build 1.0.2.1 ...`, or why it was left
 out. On any other game build nothing is read or changed.
@@ -24,7 +25,7 @@ out. On any other game build nothing is read or changed.
 
 Which weather a day gets stays the title's schedule: four seasons of two cycles each, every cycle dozens of
 authored 24-hour patterns. An in-game day is about 48 minutes. Winter is mostly clear by design; the later seasons
-bring the showers and storms. So after turning the fix on, expect the sky to start changing within an in-game day
+bring the showers and storms. So with the fix on, expect the sky to start changing within an in-game day
 or two, not at once.
 
 Not covered: rain falling under a clear sky, or a rainy sky with no rain. That is a different report and nothing

@@ -24,6 +24,8 @@ Mimesis is a fork of [RedLarp](https://github.com/snakeed/RedLarp), the AMD Rade
 3. Extract it over the `Larp\` folder. Your saves, settings and shader cache are kept.
 4. Start **`mimesis.cmd`** and pick a profile. The window title shows `LarpCity mimesis-vX.Y.Z-amd`.
 
+`mimesis.cmd` clears every `LARP_*` variable set outside it (in a console or in Windows), then sets its own and the chosen profile's. To pass one with the launcher, add it to a profile's `Env` in `bin\mimesis.ps1` (a new release overwrites that file), or use the `F10` / `settings.ini` setting where there is one. `mimesis.cmd -DryRun` lists what the game would get.
+
 | Profile | When to use it |
 |---|---|
 | [1] Recommended | Start here: the build as it comes. |

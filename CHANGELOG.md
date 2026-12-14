@@ -6,6 +6,24 @@ Before tagging a release, add its section here: `bash tools/release-notes.sh --d
 
 ## [Unreleased]
 
+## [1.1.0-rc.5] - Unreleased
+
+Pre-release for testing: 1.1.0-rc.4 with LarpCity's own weather fix in place of sov87's, and without the rain switches. Extract it over a larp v1.3.0 `Larp\` folder, or over Mimesis 1.0.0 or any 1.1.0 release candidate.
+
+Cache: NONE. No shader or pipeline changes: updating from Mimesis 1.0.0 or any 1.1.0 release candidate keeps your compiled shaders. Only the weather hooks change, and they run on the CPU.
+
+### Fidelity
+- Weather: sov87's weather progression (a 1-byte patch and ten detours) is replaced by LarpCity's weather fix ([9dfdfee8](https://github.com/larpcity/larp/commit/9dfdfee8bef9b2aeb10d17e69575e45dee8efdbc)) by gamingwithhomie, from FIocker's [#3744](https://github.com/larpcity/larp/pull/3744) and boludoz's [#4458](https://github.com/larpcity/larp/pull/4458) (a port of lowbit/ps5-gta6-weather), ported as is. It places one hook at the entry of the game's weather update, and only when 23 of the game's instructions and the first bytes of 4 functions match build 1.0.2.1. It clears a weather hold whose time is past. It lets go of a weather type a script forced and left on, ten in-game minutes after a save or after a whole in-game day, never during a timed transition. It sets the season of the furthest story chapter reached, only forward. See [docs/weather.md](docs/weather.md).
+- The weather fix is on by default in Mimesis, as sov87's was; LarpCity ships it off. To turn it off, use `F10` → *Weather fix* (Classic: the Picture page; New Look: Display → Weather) and restart, or set `weather_fix = off` in `settings.ini`, or `LARP_WEATHER_FIX=0`, which wins over the file. Profile [2] Safe leaves it on, as it left sov87's.
+- The rain switches are gone: LarpCity [#5618](https://github.com/larpcity/larp/pull/5618)'s rain sky and linear rain (`LARP_WEATHER_RAIN_SKY`, `LARP_WEATHER_RAIN_LINEAR`, `LARP_WEATHER_RAIN_LINEAR_EXP`). Rain from the weather calendar is drawn with the game's own sky and coverage curve again, as in LarpCity. The three variables are ignored, and profile [2] Safe no longer sets them.
+
+### Known limits
+- LarpCity's weather fix is experimental: upstream knows of no run yet on a save that has the stuck weather. It has not yet been seen in game on Windows in Mimesis.
+- The weather still changes slowly, on the game's own schedule: after turning the fix on, expect the sky to start changing within an in-game day or two (about 48 minutes each). Winter is mostly clear by design. The `F10` row is read once at start, and turning the fix off does not take a season back.
+- Calendar rain can look lighter than in rc.4 without the rain sky and linear rain. No weather or rain change in any Mimesis release has touched audio. Calendar rain without its sound (reported on LarpCity #5618, in cases where rain was already falling when the save loaded) is not addressed here.
+
+If the weather or rain changes for you (better or worse), say so in an issue with the `weather fix:` lines from your `play.log`, and whether rain was already falling when you loaded.
+
 ## [1.1.0-rc.4] - 2026-12-13
 
 Pre-release for testing: 1.1.0-rc.3 plus a reworked heap allocator for GPU buffers, and LarpCity #5618's latest rain updates with Mimesis follow-ups. Extract it over a larp v1.3.0 `Larp\` folder, or over Mimesis 1.0.0 or any 1.1.0 release candidate.

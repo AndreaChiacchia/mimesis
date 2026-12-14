@@ -44,6 +44,7 @@ pub mod mapmouse;
 pub mod settings;
 pub mod spatial_fallback;
 pub mod vehicle;
+pub mod weather;
 pub mod world;
 
 pub use host::HostPolicy;

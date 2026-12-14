@@ -265,6 +265,9 @@ pub fn run(
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::world(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) };
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };

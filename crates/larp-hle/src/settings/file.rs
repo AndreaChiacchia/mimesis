@@ -176,6 +176,7 @@ pub(super) fn when_localized(when: When) -> String {
 fn localize_start_reason(why: &str) -> &str {
     let key = match why {
         "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
+        "the hook is placed once, before the title starts" => "setting.start_reason.weather_fix",
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         _ => return why,

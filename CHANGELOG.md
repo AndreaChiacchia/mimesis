@@ -6,7 +6,7 @@ Before tagging a release, add its section here: `bash tools/release-notes.sh --d
 
 ## [Unreleased]
 
-## [1.1.0-rc.5] - Unreleased
+## [1.1.0-rc.5] - 2026-12-14
 
 Pre-release for testing: 1.1.0-rc.4 with LarpCity's own weather fix in place of sov87's, and without the rain switches. Extract it over a larp v1.3.0 `Larp\` folder, or over Mimesis 1.0.0 or any 1.1.0 release candidate.
 

@@ -6,7 +6,7 @@ Before tagging a release, add its section here: `bash tools/release-notes.sh --d
 
 ## [Unreleased]
 
-## [1.1.0-rc.6] - Unreleased
+## [1.1.0-rc.6] - 2026-12-14
 
 Pre-release for testing: 1.1.0-rc.5 plus eight fixes from LarpCity v1.4-rc.1, for card waits, texture heaps, large textures, local shadows and the shader translator. Extract it over a larp v1.3.0 `Larp\` folder, or over Mimesis 1.0.0 or any 1.1.0 release candidate.
 

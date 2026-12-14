@@ -6,6 +6,35 @@ Before tagging a release, add its section here: `bash tools/release-notes.sh --d
 
 ## [Unreleased]
 
+## [1.1.0-rc.6] - Unreleased
+
+Pre-release for testing: 1.1.0-rc.5 plus eight fixes from LarpCity v1.4-rc.1, for card waits, texture heaps, large textures, local shadows and the shader translator. Extract it over a larp v1.3.0 `Larp\` folder, or over Mimesis 1.0.0 or any 1.1.0 release candidate.
+
+Cache: FULL. Two of the fixes change the shader translator (LarpCity #3387 and #2068), and one changes four replacement shaders (#3958). The first launch after updating rebuilds the translations by itself, so it takes longer than usual. Keep your `cache\` folder: there is no need to delete it.
+
+The LarpCity fixes below have no switch, as upstream: profile [2] Safe does not turn them off.
+
+### Performance
+- Large textures are detiled on up to four threads. A mip of 16 MiB or more (a large uncompressed texture, or a 3D texture of many slices) is split into bands of rows: one band runs on the calling thread, the others on helper threads from a budget of three for the whole process, so detiles that overlap start at most three helpers between them. Smaller mips stay on one thread, where starting threads costs more than it saves. Upstream measured 16 MiB detiles 25-29% faster on a Ryzen 9 5950X. LarpCity [#3635](https://github.com/larpcity/larp/pull/3635) by byburak3525.
+- If a helper thread cannot be started, the bands already started finish and the calling thread detiles the rest, instead of failing with a panic. A follow-up to #3635 by cjt42554-crypto ([0a18f261](https://github.com/cjt42554-crypto/larp/commit/0a18f261cd83c49ac95f87bccee55f5c8648e3fc)).
+- A texture heap with no room for a texture says so at once, instead of first walking every free piece it has. A texture is offered to each heap of its pool in turn, so every placement paid that walk in each heap that refused it. D3D12 Memory Allocator's search now starts where VulkanMemoryAllocator's own fix starts it; the place chosen for a texture is the same. LarpCity [#3700](https://github.com/larpcity/larp/pull/3700) by Pop993.
+- The half second a frame may spend waiting for pipelines is the newest frame's. A recording thread still on an older frame no longer resets it, so two threads on different frames can no longer each wait the whole half second in turn. LarpCity [#4283](https://github.com/larpcity/larp/pull/4283) by jfm1894.
+
+### Stability
+- Waits on the card end when the card is lost, in every build. They check once a second whether the GPU device was removed, and a removed device ends the run with a message instead of leaving the game hung. Before, only builds with the debugging aids checked; release builds waited without limit. A long wait on a card that is still there carries on: `play.log` says `card wait: not ended after 10 s`, then every 60 s that it is still waiting, and `card wait: ended after all` when it ends. A host submission that has not finished after 5 s is said in `play.log` and checked the same way. LarpCity [#3372](https://github.com/larpcity/larp/pull/3372) by larping-clanker.
+- When the game releases a resource, the views of it that are still staged are let go at once, before its host copy is retired, and after the descriptor tables' locks are released. Before, they waited for a later sweep, still holding the resource's host copy. LarpCity [#6491](https://github.com/larpcity/larp/pull/6491) by ExzoTikStyle, which supersedes #4831. The hair fix's cleanup when a texture is released is unchanged.
+
+### Fidelity
+- Local shadows: in the four replacement shaders of the local-shadow trace passes, the shader compiler moved a wave ballot into both arms of a branch, so one denoise record of each wave could be lost. They now count on the ballot taken before the branch. LarpCity [#3958](https://github.com/larpcity/larp/pull/3958) by Hoernchen.
+- A console program written for 64-lane waves, run on a GPU in 32-lane waves, in a group whose size is not a multiple of 32: the last, partial wave now takes the group's final threads. Before, a full wave could reach past the end of the group and leave a gap in its threads. LarpCity [#3387](https://github.com/larpcity/larp/pull/3387) by Xyzstk.
+- The shader translator reads `v_nop`, `v_pipeflush` and `v_clrexcp` at their true length, so the instruction after them is no longer misread, and a VOP3 `v_cmpx` compare writes the execution mask, as on the console. LarpCity [#2068](https://github.com/larpcity/larp/pull/2068) by YoshiNb.
+
+### Known limits
+- Not yet seen in game on Windows in Mimesis. CI built the release, checked the diagnostics build and passed every unit test. #3387's hardware test, which needs a GPU with 32-lane waves, has not been run.
+- Not yet checked on Radeon: cold and warm starts, repeated reloads, hair and texture changes, terrain visibility, and local shadows at medium through ultra.
+
+If loads, textures, hair or local shadows change for you (better or worse), or the game stops with a `card wait` line in `play.log`, say so in an issue with your GPU, driver, the profile you picked, and the `card wait` lines from your `play.log`.
+
 ## [1.1.0-rc.5] - 2026-12-14
 
 Pre-release for testing: 1.1.0-rc.4 with LarpCity's own weather fix in place of sov87's, and without the rain switches. Extract it over a larp v1.3.0 `Larp\` folder, or over Mimesis 1.0.0 or any 1.1.0 release candidate.
